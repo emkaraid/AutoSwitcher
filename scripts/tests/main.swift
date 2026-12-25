@@ -180,12 +180,21 @@ if CommandLine.arguments.count == 3 {
             return true
         } catch { return false }
     }
-    check("signed upgrade",valid("2.0.0","1.4.3"))
-    check("reject version mismatch",!valid("2.0.1","1.4.3"))
-    check("reject same version",!valid("2.0.0","2.0.0"))
-    check("reject downgrade",!valid("2.0.0","2.1.0"))
+    check("signed upgrade",valid("2.0.1","2.0.0"))
+    check("reject version mismatch",!valid("2.0.2","2.0.0"))
+    check("reject same version",!valid("2.0.1","2.0.1"))
+    check("reject downgrade",!valid("2.0.1","2.1.0"))
 }
 
+print("== 2.0.1 regressions ==")
+check("web trailing NBSP", Focus.matches("привет?\u{a0}", "привет? "))
+check("reject different suffix", !Focus.matches("пример ", "привет "))
+check("reject newline", !Focus.matches("привет\n", "привет "))
+var afterLink = TypingPolicy.Token()
+afterLink.feed("https://example.org/\u{a0}gjcvjnhb")
+check("NBSP after URL", !afterLink.blocked)
+expectWrong("gjcvjnhb",.english,"посмотри")
+expectWrong("dybvfntkmyj",.english,"внимательно")
 print("== 2.0 regressions ==")
 for w in ["SQL","DNS","PDF","C","GPU","API","abc.pdf","GitHub"] { expectCorrect(w,.english) }
 for w in ["ГРП","ПДФ","НДС","МПа","СНТ","ФНС","ШРП","ГОСТ"] { expectCorrect(w,.russian) }

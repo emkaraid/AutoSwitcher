@@ -48,8 +48,8 @@ final class AutoCorrector {
     /// Records the last correction so SmartUndoManager can revert it.
     struct LastCorrection {
         let originalWrongText: String   // the word the user actually typed
-        let originalTrailing: String    // the boundary they typed after it, as typed
-        let correctedText: String       // what we typed instead (word + converted boundary)
+        var originalTrailing: String    // the boundary they typed after it, as typed
+        var correctedText: String       // what we typed instead (word + converted boundary)
         let fromLayout: KeyboardLayout  // layout active when user was typing
         let toLayout: KeyboardLayout    // layout we switched to
         let timestamp: Date
@@ -79,6 +79,20 @@ final class AutoCorrector {
         lock.unlock()
         lastFocus = nil
     }
+    /// Only punctuation and spaces immediately following an automatic
+    /// correction belong to its undo record. Never extend across Enter or Tab.
+    func extendUndo(_ suffix: String) -> Bool {
+        guard !suffix.isEmpty, suffix.allSatisfy({ " !?…\u{a0}".contains($0) }) else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        guard var record = _lastCorrection, !record.isManual,
+              record.originalTrailing.count + suffix.count <= 8 else { return false }
+        record.originalTrailing += suffix
+        record.correctedText += suffix
+        _lastCorrection = record
+        return true
+    }
+
     var onAbort: (() -> Void)?
     var onRevert: ((String) -> Void)?
     @discardableResult
@@ -144,7 +158,8 @@ final class AutoCorrector {
                 return
             }
             guard focus.valid() else { return }
-            switch focus.replaceSuffix(old,with:result) {
+            let replacement = focus.replaceSuffix(old,with:result)
+            switch replacement {
             case .done: method="accessibility"
             case .abort:
                 if focus.valid() {
@@ -152,14 +167,20 @@ final class AutoCorrector {
                     if !undo && !record.originalTrailing.isEmpty { self.postUnicode(record.originalTrailing) }
                 }
                 return
-            case .fallback:
-                method="keys"
+            case .fallback, .webKeys:
+                guard focus.valid() else { return }
+                method = replacement == .webKeys ? "web-keys" : "keys"
                 for _ in old {
                     guard focus.valid(checkField:false) else { return }
                     self.postKey(virtualKey:CGKeyCode(kVK_Delete),modifiers:[])
                 }
                 guard focus.valid() else { return }
-                self.postUnicode(result)
+                // Chromium treats a multi-character keyboard event as a
+                // single key. Keep the stream ordered, with one event per character.
+                for character in result {
+                    guard focus.valid(checkField:false) else { return }
+                    self.postUnicode(String(character))
+                }
             }
             if let key = trailingKey {
                 guard focus.valid() else { return }

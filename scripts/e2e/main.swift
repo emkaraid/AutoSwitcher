@@ -270,6 +270,27 @@ final class Harness: NSObject, NSApplicationDelegate {
             check("ordinary English in smart mode","good ")
             return
         }
+        if CommandLine.arguments.contains("--option") {
+            reset(layout:en)
+            let prefix="https://docs.example.org/\u{a0}"
+            DispatchQueue.main.sync {textView.string=prefix;textView.setSelectedRange(NSRange(location:prefix.utf16.count,length:0))}
+            typeKeys("gjcvjnhb ",interval:0.082)
+            check("phrase after link",prefix+"посмотри ")
+            optionTap()
+            check("Option after smart word and space",prefix+"gjcvjnhb ")
+            reset(layout:en); typeKeys("ghbdtn? ",interval:0.012)
+            check("question with space","привет? ")
+            optionTap()
+            check("undo question with space","ghbdtn? ")
+            reset(layout:en); typeKeys("ghbctn ")
+            optionTap()
+            check("manual last","присет ")
+            reset(layout:en); typeKeys("ghbd")
+            check("early","прив")
+            optionTap()
+            check("undo early","ghbd")
+            return
+        }
         if CommandLine.arguments.contains("--extra") {
             reset(layout:en); typeKeys("e nt,z ;ehyfk ;t tcnm? ")
             check("sentence with punctuation","у тебя журнал же есть? ")

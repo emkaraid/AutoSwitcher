@@ -62,13 +62,47 @@ struct Focus {
         guard let field, let val = AXValueCreate(.cfRange,&copy) else { return false }
         return AXUIElementSetAttributeValue(field,kAXSelectedTextRangeAttribute as CFString,val) == .success
     }
-    enum Replacement { case done, fallback, abort }
+    // Chromium reports successful AX selection before it takes effect, and
+    // can acknowledge AXSelectedText without editing a contenteditable field.
+    // Avoid changing the selection there. Verify the suffix before using keys.
+    var isWebEditor: Bool {
+        guard var node = field else { return false }
+        let id = NSRunningApplication(processIdentifier:pid)?.bundleIdentifier ?? ""
+        if ["com.openai.codex","com.google.Chrome","com.brave.Browser",
+            "com.microsoft.edgemac","org.chromium.Chromium"].contains(id) { return true }
+        for _ in 0..<8 {
+            if Self.attribute(node,kAXRoleAttribute) as? String == "AXWebArea" { return true }
+            guard let parent = Self.attribute(node,kAXParentAttribute),
+                  CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
+            node = parent as! AXUIElement
+        }
+        return false
+    }
+
+    static func matches(_ actual: String, _ expected: String) -> Bool {
+        // contenteditable represents trailing spaces as NBSP.
+        func normalized(_ s: String) -> String {
+            s.replacingOccurrences(of:"\u{00a0}",with:" ")
+        }
+        return normalized(actual).caseInsensitiveCompare(normalized(expected)) == .orderedSame
+    }
+
+    enum Replacement { case done, fallback, webKeys, abort }
     func replaceSuffix(_ old: String, with new: String) -> Replacement {
         guard let field, let caret = selectedRange else { return .fallback }
         guard caret.length == 0, caret.location >= old.utf16.count else { return .abort }
         let range = CFRange(location: caret.location-old.utf16.count, length: old.utf16.count)
         guard let actual = text(range) else { return .fallback }
-        guard actual.caseInsensitiveCompare(old) == .orderedSame else { return .abort }
+        guard Self.matches(actual,old) else {
+            Diag.log("correction skipped: suffix mismatch, same length=\(actual.utf16.count == old.utf16.count)")
+            return .abort
+        }
+        if isWebEditor {
+            guard valid(), let current = selectedRange,
+                  current.location == caret.location, current.length == 0,
+                  text(range) == actual else { return .abort }
+            return .webKeys
+        }
         guard canSet(kAXSelectedTextRangeAttribute), canSet(kAXSelectedTextAttribute) else { return .fallback }
         guard valid(), select(range) else { return .abort }
         guard valid(), selectedRange?.location == range.location, selectedRange?.length == range.length,

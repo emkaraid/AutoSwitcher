@@ -337,6 +337,10 @@ final class KeyboardMonitor {
             return Unmanaged.passUnretained(event)
         }
         if autoCorrector.isCorrecting {
+            if type == .flagsChanged {
+                handleFlagsChanged(event:event)
+                return Unmanaged.passUnretained(event)
+            }
             modifierTap.cancel()
             if type == .keyDown && (event.flags.contains(.maskCommand) || event.flags.contains(.maskControl)) {
                 resetContext()
@@ -403,6 +407,7 @@ final class KeyboardMonitor {
     /// typing, but no detection, no Smart Undo, no hotkeys.
     private func handleReplayed(event: CGEvent) {
         modifierTap.cancel()
+        let hadTyped = userTypedSinceCorrection
         userTypedSinceCorrection = true
 
         let flags = event.flags
@@ -426,6 +431,7 @@ final class KeyboardMonitor {
             clearBuffer()
             lastCompleted = nil
         } else if isWordBoundary(typed) {
+            if !hadTyped && autoCorrector.extendUndo(typed) { userTypedSinceCorrection = false }
             noteBoundary(typed)
         } else {
             append(typed)
@@ -441,7 +447,17 @@ final class KeyboardMonitor {
         if modifierTap.update(key:Int(event.getIntegerValueField(.keyboardEventKeycode)),
                               flags:event.flags, now:ProcessInfo.processInfo.systemUptime,
                               control: UserDefaults.standard.bool(forKey:"controlTap")) {
-            handleOptionTap()
+            if autoCorrector.isCorrecting {
+                let request = revision
+                let epoch = Focus.generation
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.02) { [weak self] in
+                    guard let self, self.isRunning, self.revision == request,
+                          Focus.generation == epoch, !self.autoCorrector.isCorrecting else { return }
+                    self.handleOptionTap()
+                }
+            } else {
+                handleOptionTap()
+            }
         }
     }
 
@@ -499,7 +515,10 @@ final class KeyboardMonitor {
         lastCompleted = last.originalTrailing.isEmpty
             ? nil
             : (original, last.originalTrailing, Date())
-        if last.originalTrailing.isEmpty { setBuffer(original) }
+        if last.originalTrailing.isEmpty {
+            setBuffer(original)
+            manualWordPending = true
+        }
         return true
     }
 
@@ -640,8 +659,20 @@ final class KeyboardMonitor {
             return Unmanaged.passUnretained(event)
         }
 
-        // Extract the typed unicode characters from the event.
-        let typed = unicodeString(from: event)
+        // The event tap can retain the old layout after an early conversion
+        // while the editor already receives characters in the new layout.
+        // Keep the remaining physical keys in the same alphabet as the prefix.
+        var typed = unicodeString(from: event)
+        if manualWordPending, let raw = typed, raw.count == 1,
+           LayoutManager.isTextKey(keyCode),
+           let target = layoutFromBufferScript(snapshotBuffer()),
+           layoutManager.current() == target,
+           let rendered = layoutManager.character(forKeyCode:keyCode,
+               shift:event.flags.contains(.maskShift),
+               capsLock:event.flags.contains(.maskAlphaShift),in:target),
+           rendered.count == 1, raw != rendered {
+            typed = rendered
+        }
 
         // F-keys, Fn+arrows & co. report private-use "characters"
         // (U+F700…). They are not text: treating them as a word boundary
@@ -677,6 +708,7 @@ final class KeyboardMonitor {
                     return nil
                 }
             }
+            if !hadTyped && autoCorrector.extendUndo(typed) { userTypedSinceCorrection = false }
             // No correction: remember the word for manual ⌥ conversion.
             noteBoundary(typed)
             return Unmanaged.passUnretained(event)
