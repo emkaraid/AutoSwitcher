@@ -7,6 +7,7 @@
 //
 
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct DictionaryView: View {
     @State private var words: [String] = []
@@ -38,6 +39,8 @@ struct DictionaryView: View {
             .listStyle(.bordered(alternatesRowBackgrounds: true))
 
             HStack {
+                Button(l10n.isRussian ? "Импорт…" : "Import…") { transfer(false) }
+                Button(l10n.isRussian ? "Экспорт…" : "Export…") { transfer(true) }
                 Spacer()
                 Button(l10n.t("dict.remove"), action: removeSelected)
                     .disabled(selection.isEmpty)
@@ -45,6 +48,9 @@ struct DictionaryView: View {
         }
         .padding(16)
         .onAppear(perform: load)
+        .onReceive(NotificationCenter.default.publisher(for:UserDefaults.didChangeNotification)) { _ in
+            if words != Whitelist.words { load() }
+        }
     }
 
     // MARK: - Persistence (UserDefaults string-array)
@@ -53,25 +59,24 @@ struct DictionaryView: View {
         words = UserDefaults.standard.stringArray(forKey: AppSettings.Keys.whitelistWords) ?? []
     }
 
-    private func save() {
-        UserDefaults.standard.set(words, forKey: AppSettings.Keys.whitelistWords)
-    }
 
-    private func addWord() {
-        let trimmed = newWord.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if !words.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
-            words.append(trimmed)
-            words.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-            save()
-        }
-        newWord = ""
+    private func transfer(_ exporting:Bool) {
+        do {
+            if exporting {
+                let panel=NSSavePanel()
+                panel.nameFieldStringValue="AutoSwitcher.txt"
+                guard panel.runModal() == .OK, let url=panel.url else { return }
+                try Whitelist.words.joined(separator:"\n").write(to:url,atomically:true,encoding:.utf8)
+            } else {
+                let panel=NSOpenPanel()
+                panel.allowedContentTypes=[.plainText]
+                guard panel.runModal() == .OK, let url=panel.url else { return }
+                let list=try String(contentsOf:url,encoding:.utf8).components(separatedBy:.newlines)
+                Whitelist.merge(list)
+                load()
+            }
+        } catch { NSAlert(error:error).runModal() }
     }
-
-    private func removeSelected() {
-        guard !selection.isEmpty else { return }
-        words.removeAll { selection.contains($0) }
-        selection.removeAll()
-        save()
-    }
+    private func addWord() { Whitelist.merge([newWord]); newWord=""; load() }
+    private func removeSelected() { Whitelist.merge([],removing:selection); selection.removeAll(); load() }
 }

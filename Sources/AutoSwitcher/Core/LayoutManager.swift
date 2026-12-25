@@ -54,6 +54,10 @@ final class LayoutManager {
     private var lastUnclassifiedID: String?
 
     /// "enID|ruID" the current LayoutDetector key map was built from.
+    private var cachedSources: [(id:String,source:TISInputSource)]?
+    func invalidateSources() { cachedSources = nil }
+    func available(_ language: KeyboardLayout) -> Bool { enabledSource(matching:language) != nil }
+
     private var keyMapSourcePair: String?
 
     // MARK: - Classification
@@ -206,6 +210,7 @@ final class LayoutManager {
 
     /// Enabled keyboard layouts (not input methods / emoji palettes).
     private func enabledKeyboardLayouts() -> [(id: String, source: TISInputSource)] {
+        if let cachedSources { return cachedSources }
         guard let typeKey = kTISPropertyInputSourceType,
               let layoutType = kTISTypeKeyboardLayout else {
             return []
@@ -217,10 +222,11 @@ final class LayoutManager {
                 as? [TISInputSource] else {
             return []
         }
-        return list.compactMap { source in
+        cachedSources = list.compactMap { source in
             guard let id = sourceID(of: source), isEnabled(source) else { return nil }
             return (id, source)
         }
+        return cachedSources ?? []
     }
 
     private func isEnabled(_ source: TISInputSource) -> Bool {
@@ -270,7 +276,7 @@ final class LayoutManager {
                                     UInt16(kUCKeyActionDown),
                                     modifiers,
                                     UInt32(LMGetKbdType()),
-                                    OptionBits(kUCKeyTranslateNoDeadKeysBit),
+                                    OptionBits(kUCKeyTranslateNoDeadKeysMask),
                                     &deadKeyState,
                                     chars.count,
                                     &length,

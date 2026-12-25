@@ -17,6 +17,7 @@ import AppKit
 
 struct MenuBarContentView: View {
     @Binding var engineEnabled: Bool
+    @AppStorage("typingMode") var mode = "careful"
     let layoutManager: LayoutManager
     @ObservedObject var layoutState: LayoutState
     @EnvironmentObject var permissions: PermissionsManager
@@ -53,6 +54,9 @@ struct MenuBarContentView: View {
             layoutManager.switchTo(switchTarget)
         }
 
+        Picker(l10n.isRussian ? "Режим" : "Mode",selection:$mode) {
+            ForEach([TypingMode.careful,.smart,.manual],id:\.self) { Text($0.label).tag($0.rawValue) }
+        }.pickerStyle(.menu)
         // Temporary pause without touching the persistent enable toggle.
         if pause.isPaused {
             Button(resumeTitle) {

@@ -8,6 +8,7 @@
 //
 
 import Foundation
+import AppKit
 import Combine
 
 final class StatsStore: ObservableObject {
@@ -23,10 +24,14 @@ final class StatsStore: ObservableObject {
         return f
     }()
 
+    @Published private(set) var history: [String:Int] = UserDefaults.standard.dictionary(forKey:"dailyHistory") as? [String:Int] ?? [:]
+
     private init() {
         rollOverIfNeeded()
         today = UserDefaults.standard.integer(forKey: AppSettings.Keys.statsToday)
         total = UserDefaults.standard.integer(forKey: AppSettings.Keys.statsTotal)
+        NotificationCenter.default.addObserver(forName:.NSCalendarDayChanged,object:nil,queue:.main) { [weak self] _ in self?.rollOverIfNeeded() }
+        NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didWakeNotification,object:nil,queue:.main) { [weak self] _ in self?.rollOverIfNeeded() }
     }
 
     /// Thread-safe: hops to main (all @Published mutations must be there).
@@ -54,10 +59,11 @@ final class StatsStore: ObservableObject {
         if Thread.isMainThread { block() } else { DispatchQueue.main.async(execute: block) }
     }
 
-    private func rollOverIfNeeded() {
+    func rollOverIfNeeded() {
         let todayStamp = dayFormatter.string(from: Date())
         let stored = UserDefaults.standard.string(forKey: AppSettings.Keys.statsDay)
         if stored != todayStamp {
+            if let stored { history[stored] = UserDefaults.standard.integer(forKey: AppSettings.Keys.statsToday) }
             UserDefaults.standard.set(todayStamp, forKey: AppSettings.Keys.statsDay)
             UserDefaults.standard.set(0, forKey: AppSettings.Keys.statsToday)
             today = 0
@@ -65,6 +71,9 @@ final class StatsStore: ObservableObject {
     }
 
     private func persist() {
+        history[dayFormatter.string(from: Date())] = today
+        if history.count > 30 { history = history.filter { Set(history.keys.sorted().suffix(30)).contains($0.key) } }
+        UserDefaults.standard.set(history,forKey:"dailyHistory")
         UserDefaults.standard.set(today, forKey: AppSettings.Keys.statsToday)
         UserDefaults.standard.set(total, forKey: AppSettings.Keys.statsTotal)
     }

@@ -82,6 +82,14 @@ final class Harness: NSObject, NSApplicationDelegate {
     init(outPath: String) { self.outPath = outPath }
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        guard CGPreflightPostEventAccess() else {
+            aborted=true
+            report.append("Cannot post test events. No changes made.")
+            writeReport()
+            NSApp.terminate(nil)
+            return
+        }
+        _ = keyFor
         buildMenu()
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 220),
                           styleMask: [.titled], backing: .buffered, defer: false)
@@ -170,6 +178,7 @@ final class Harness: NSObject, NSApplicationDelegate {
     /// Type the keycaps of `keys` (as printed on a US keyboard) at `interval`.
     func typeKeys(_ keys: String, interval: TimeInterval = 0.045) {
         for ch in keys {
+            if aborted { return }
             guard let (code, shift) = keyFor[ch] else {
                 report.append("  ! no key for '\(ch)'"); continue
             }
@@ -196,6 +205,7 @@ final class Harness: NSObject, NSApplicationDelegate {
     /// Fresh field + fresh AutoSwitcher state (an arrow key resets its word
     /// buffer and "last word") + the starting layout for the case.
     func reset(layout: String) {
+        guard ensureFocus() else { return }
         DispatchQueue.main.sync { textView.string = "" }
         post(CGKeyCode(kVK_LeftArrow))
         selectLayout(layout)
@@ -203,6 +213,7 @@ final class Harness: NSObject, NSApplicationDelegate {
     }
 
     func check(_ name: String, _ expected: String, settle: TimeInterval = 0.9) {
+        if aborted { return }
         Thread.sleep(forTimeInterval: settle)
         guard !aborted else { return }
         let got = text
@@ -233,12 +244,13 @@ final class Harness: NSObject, NSApplicationDelegate {
     func runAll() {
         let original = currentLayoutID()
         let en = "com.apple.keylayout.ABC", ru = "com.apple.keylayout.Russian"
-        let userClipboard = DispatchQueue.main.sync { snapshotClipboard() }
+        var userClipboard: [NSPasteboardItem]?
         defer {
             // Give any in-flight ⌥⇧R time to finish its own restore first.
             Thread.sleep(forTimeInterval: 1.5)
             DispatchQueue.main.sync {
                 let pb = NSPasteboard.general
+                guard let userClipboard, pb.string(forType:.string) == "CLIPBOARD-SENTINEL" else { return }
                 pb.clearContents()
                 if !userClipboard.isEmpty { pb.writeObjects(userClipboard) }
             }
@@ -246,6 +258,40 @@ final class Harness: NSObject, NSApplicationDelegate {
             writeReport()
         }
 
+        if CommandLine.arguments.contains("--smart") {
+            reset(layout:en); typeKeys("ghbd")
+            check("smart before space","прив")
+            checkLayout("smart changes layout",ru)
+            typeKeys("tn ")
+            check("smart continues","привет ")
+            reset(layout:ru); typeKeys("hello", interval:0.012)
+            check("smart reverse","hello")
+            reset(layout:en); typeKeys("good ")
+            check("ordinary English in smart mode","good ")
+            return
+        }
+        if CommandLine.arguments.contains("--extra") {
+            reset(layout:en); typeKeys("e nt,z ;ehyfk ;t tcnm? ")
+            check("sentence with punctuation","у тебя журнал же есть? ")
+            reset(layout:en); typeKeys("aaa AAA ")
+            check("repeated letters","aaa AAA ")
+            reset(layout:en); typeKeys("user@ghbdtn.com /ghbdtn file.pdf ")
+            check("addresses and paths","user@ghbdtn.com /ghbdtn file.pdf ")
+            reset(layout:en); typeKeys("ghbdtn")
+            DispatchQueue.main.sync { textView.string="target"; textView.setSelectedRange(NSRange(location:6,length:0)) }
+            typeKeys(" ")
+            check("do not replace changed text","target ")
+            reset(layout:en); typeKeys("ghbdtn")
+            post(CGKeyCode(kVK_Return))
+            check("optional correction on Enter","привет\n")
+            optionTap()
+            check("Option after correction on Enter","привет\n")
+            reset(layout:en)
+            DispatchQueue.main.sync { textView.string="Hello"; textView.selectAll(nil) }
+            post(CGKeyCode(kVK_ANSI_U),flags:[.maskAlternate,.maskShift])
+            check("change selected case","HELLO")
+            return
+        }
         report.append("== basic corrections (start in ABC) ==")
         reset(layout: en); typeKeys("ghbdtn ");      check("ghbdtn␣ → привет␣", "привет ")
         checkLayout("layout switched to Russian after the correction", ru)
@@ -272,10 +318,25 @@ final class Harness: NSObject, NSApplicationDelegate {
         check("cegth␣ → супер␣, then ⌥ reverts WITH the space → cegth␣", "cegth ")
         checkLayout("layout back to ABC after the revert", en)
 
+        reset(layout:en); typeKeys("ghbdtn ")
+        Thread.sleep(forTimeInterval:0.6)
+        post(CGKeyCode(kVK_Return))
+        optionTap()
+        check("Enter clears undo","привет \n")
+        reset(layout: en); typeKeys("SQL DNS PDF "); check("technical terms", "SQL DNS PDF ")
+        reset(layout: en); typeKeys("ghbd")
+        guard ensureFocus() else { return }
+        modifier(kVK_Option,flags:.maskAlternate)
+        modifier(kVK_Shift,flags:[.maskAlternate,.maskShift])
+        modifier(kVK_Shift,flags:.maskAlternate)
+        modifier(kVK_Option,flags:[])
+        check("shift released first does not trigger Option","ghbd")
         report.append("== ⌥⇧R on a selection ==")
         reset(layout: en)
+        guard ensureFocus() else { return }
         let pb = NSPasteboard.general
         DispatchQueue.main.sync {
+            userClipboard = snapshotClipboard()
             pb.clearContents(); pb.setString("CLIPBOARD-SENTINEL", forType: .string)
             textView.string = "ghbdtn vbh"; textView.selectAll(nil)
         }
@@ -284,8 +345,9 @@ final class Harness: NSObject, NSApplicationDelegate {
         check("selected 'ghbdtn vbh' ⌥⇧R → привет мир", "привет мир", settle: 1.0)
         let clip = DispatchQueue.main.sync { pb.string(forType: .string) }
         if clip == "CLIPBOARD-SENTINEL" { passed += 1; report.append("  PASS  clipboard restored after ⌥⇧R") }
-        else { failed += 1; report.append("* FAIL  clipboard after ⌥⇧R is «\(clip ?? "nil")»") }
+        else { failed += 1; report.append("* FAIL  clipboard changed after ⌥⇧R") }
 
+        guard ensureFocus(), clip == "CLIPBOARD-SENTINEL" else { return }
         reset(layout: en)
         DispatchQueue.main.sync {
             textView.string = "abc"; textView.setSelectedRange(NSRange(location: 3, length: 0))
@@ -297,13 +359,14 @@ final class Harness: NSObject, NSApplicationDelegate {
         if clip2 == "CLIPBOARD-SENTINEL" && text == "abc" {
             passed += 1; report.append("  PASS  ⌥⇧R with no selection changes neither text nor clipboard")
         } else {
-            failed += 1; report.append("* FAIL  ⌥⇧R with no selection: text «\(text)», clipboard «\(clip2 ?? "nil")»")
+            failed += 1; report.append("* FAIL  ⌥⇧R with no selection: text «\(text)», clipboard check failed")
         }
 
         report.append("== Backspace right after a correction ==")
         reset(layout: en); typeKeys("cfvjktn "); Thread.sleep(forTimeInterval: 0.7)
         post(CGKeyCode(kVK_Delete))
         let afterBackspace = { () -> String in Thread.sleep(forTimeInterval: 0.9); return self.text }()
+        check("plain backspace", "самолет", settle:0.1)
         report.append("  INFO  самолет␣ then ⌫ → «\(afterBackspace)» "
                       + "(«самолет» = plain delete of the space; «cfvjktn » = Smart Undo is on)")
     }

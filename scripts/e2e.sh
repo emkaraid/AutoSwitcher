@@ -26,6 +26,6 @@ fi
 echo "Testing AutoSwitcher $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/AutoSwitcher.app/Contents/Info.plist 2>/dev/null || echo '?')"
 
 REPORT="${WORK}/report.txt"
-"${BIN}" "${REPORT}" 2>/dev/null || true
+"${BIN}" "${REPORT}" "$@" 2>/dev/null || true
 cat "${REPORT}"
-grep -q "failed" "${REPORT}" && grep -q "RESULT: .* 0 failed" "${REPORT}"
+grep -Eq '^RESULT: [1-9][0-9]* passed, 0 failed$' "$REPORT"

@@ -15,21 +15,45 @@ import UniformTypeIdentifiers
 struct AppExceptionsView: View {
     @ObservedObject private var l10n = L10n.shared
 
+    @ObservedObject private var profiles = Profiles.shared
     @State private var bundleIDs: [String] = AppExceptionsView.load()
+    private var ids:[String] {
+        Array(Set(bundleIDs + Array(profiles.modes.keys) + Array(profiles.layouts.keys))).sorted()
+    }
+    private func mode(_ id:String) -> Binding<String> {
+        Binding(get:{bundleIDs.contains(id) ? "disabled" : profiles.modes[id] ?? "inherit"},set:{ value in
+            bundleIDs.removeAll { $0 == id }
+            if value == "disabled" { bundleIDs.append(id) }
+            profiles.modes[id] = value
+            persist()
+        })
+    }
     @State private var selection = Set<String>()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(l10n.t("apps.title"))
                 .font(.headline)
-            Text(l10n.t("apps.subtitle"))
+            Text(l10n.isRussian ? "Настройте режим и язык при переходе в приложение." : "Choose mode and layout when switching apps.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
             List(selection: $selection) {
-                ForEach(bundleIDs, id: \.self) { id in
-                    AppRow(bundleID: id)
-                        .tag(id)
+                ForEach(ids, id: \.self) { id in
+                    HStack {
+                        AppRow(bundleID:id)
+                        Spacer()
+                        Picker("",selection:mode(id)) {
+                            Text(l10n.isRussian ? "Общий" : "Default").tag("inherit")
+                            ForEach(TypingMode.allCases,id:\.self) { Text($0.label).tag($0.rawValue) }
+                        }.labelsHidden().frame(width:145)
+                        Picker("",selection:Binding(get:{profiles.layouts[id] ?? ""},set:{profiles.layouts[id]=$0})) {
+                            Text(l10n.isRussian ? "Как есть" : "Keep").tag("")
+                            Text(l10n.isRussian ? "Запоминать" : "Remember").tag("remember")
+                            Text("Русский").tag("ru")
+                            Text("English").tag("en")
+                        }.labelsHidden().frame(width:135).disabled(bundleIDs.contains(id))
+                    }.tag(id)
                 }
             }
             .listStyle(.bordered)
@@ -37,6 +61,7 @@ struct AppExceptionsView: View {
             HStack {
                 Button(l10n.t("apps.add")) { addViaOpenPanel() }
                 Button(l10n.t("apps.remove")) {
+                    for id in selection { profiles.layouts[id]=nil; profiles.modes[id]=nil }
                     bundleIDs.removeAll { selection.contains($0) }
                     selection.removeAll()
                     persist()
@@ -44,6 +69,7 @@ struct AppExceptionsView: View {
                 .disabled(selection.isEmpty)
                 Spacer()
                 Button(l10n.t("apps.reset")) {
+                    profiles.modes=[:]; profiles.layouts=[:]
                     bundleIDs = AppSettings.defaultIgnoredBundleIDs
                     selection.removeAll()
                     persist()
@@ -73,8 +99,8 @@ struct AppExceptionsView: View {
         guard panel.runModal() == .OK else { return }
         for url in panel.urls {
             guard let id = Bundle(url: url)?.bundleIdentifier else { continue }
-            if !bundleIDs.contains(id) {
-                bundleIDs.append(id)
+            if !ids.contains(id) {
+                profiles.modes[id]="inherit"
             }
         }
         bundleIDs.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }

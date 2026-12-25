@@ -17,6 +17,15 @@ import Foundation
 import AppKit
 
 enum WordChecker {
+    static private(set) var healthy = true
+    private static let cache = NSCache<NSNumber,NSNumber>()
+    static func probe() {
+        cache.removeAllObjects()
+        healthy = true
+        let ok = isEnglish("hello") && isRussian("привет") && !isEnglish("qzxqzxqzx") && !isRussian("щъщъщъ")
+        healthy = ok
+        Diag.log("Dictionaries ready=\(ok)")
+    }
 
     /// Returns true if `word` is recognised by macOS's spell checker for
     /// the requested language. The check uses a fresh-init checker (cheap)
@@ -31,6 +40,9 @@ enum WordChecker {
 
         // checkSpelling returns a range of length 0 when nothing is wrong.
         // Length > 0 means "this looks misspelled".
+        guard healthy else { return false }
+        let key = NSNumber(value:(language+"|"+trimmed).hashValue)
+        if let known = cache.object(forKey:key) { return known.boolValue }
         let checker = NSSpellChecker.shared
         let range = checker.checkSpelling(
             of: trimmed,
@@ -40,6 +52,8 @@ enum WordChecker {
             inSpellDocumentWithTag: 0,
             wordCount: nil
         )
+        cache.countLimit = 512
+        cache.setObject(NSNumber(value:range.length == 0),forKey:key)
         return range.length == 0
     }
 

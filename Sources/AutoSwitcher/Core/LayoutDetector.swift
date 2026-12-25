@@ -132,7 +132,7 @@ struct LayoutDetector {
     /// active — looks like it was meant for the other layout.
     static func analyze(word: String, current: KeyboardLayout) -> Verdict {
         // Trivial early exit: empty word.
-        if word.isEmpty { return .looksCorrect }
+        if word.isEmpty || !WordChecker.healthy || TypingPolicy.protected(word,enabled: UserDefaults.standard.object(forKey:"protectTechnical") as? Bool ?? true) { return .looksCorrect }
 
         // Short words (1–2 letters): only the dictionary path can decide
         // safely. Letters like "a", "I", "я" must NOT be force-corrected.

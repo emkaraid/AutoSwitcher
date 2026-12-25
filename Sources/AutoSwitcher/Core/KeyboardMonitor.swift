@@ -1,28 +1,3 @@
-//
-//  KeyboardMonitor.swift
-//  AutoSwitcher
-//
-//  Phase 3 (+ glue for 4/5/6/7/8): The CGEventTap that watches every key
-//  press session-wide and feeds the detector / corrector pipeline.
-//
-//  Threading model:
-//   - The tap is attached to the app's MAIN runloop (the most reliable
-//     place on macOS 14+; private dispatch-queue runloops have shown
-//     intermittent delivery problems where GCD reassigns worker threads).
-//   - The tap callback is intentionally cheap: parse, update a buffered
-//     string, optionally fire AutoCorrector.performCorrection — which then
-//     does its actual posting on a global queue. So even though we run on
-//     the main runloop, we never block on event delivery.
-//
-//  Safety:
-//   - If the tap is killed by the system (timeout, error) we re-enable it.
-//   - We never touch keystrokes when Secure Input is active.
-//   - We never touch keystrokes for blacklisted apps.
-//   - We never touch our own synthesized events (tagged via user data).
-//   - Keys typed DURING a correction are held back and replayed after it,
-//     so they can't interleave with the corrector's backspaces.
-//
-
 import Foundation
 import AppKit
 import CoreGraphics
@@ -59,10 +34,54 @@ final class KeyboardMonitor {
 
     // MARK: - Option-tap / revert-safety state (main-runloop confined)
 
-    /// True while a "clean ⌥ tap" is still possible: Option went down alone
-    /// and no key/click has happened since. Any other event cancels it.
-    private var optionTapCandidate = false
-    private var optionDownAt: Date?
+    private var modifierTap = ModifierTap()
+    private var token = TypingPolicy.Token()
+    private var lastLanguage: KeyboardLayout?
+    private var overflow = false
+    private var revision = 0
+
+    func resetContext() {
+        Focus.invalidate()
+        modifierTap.cancel()
+        clearBuffer()
+        token = .init()
+        lastLanguage = nil
+        lastCompleted = nil
+        userTypedSinceCorrection = true
+        autoCorrector.invalidateUndo()
+    }
+
+    private func liveCandidate() {
+        guard Profiles.shared.mode == .smart, !manualWordPending, !overflow, !token.blocked,
+              WordChecker.healthy, !isCapsLockOn() else { return }
+        let word = snapshotBuffer()
+        let min = UserDefaults.standard.integer(forKey:"prefixLength")
+        guard word.count >= (min == 0 ? 4 : min), word.count <= 12,
+              let source = layoutFromBufferScript(word) else { return }
+        let request = revision
+        let context = lastLanguage
+        DispatchQueue.global(qos:.userInitiated).async { [weak self] in
+            guard let result = TypingPolicy.candidate(word,from:source,minimum:min == 0 ? 4 : min,context:context) else { return }
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.035) { [weak self] in
+                guard let self, self.revision == request, self.isRunning, !self.autoCorrector.isCorrecting,
+                      self.snapshotBuffer() == word, !self.manualWordPending,
+                      Profiles.shared.mode == .smart, !Profiles.shared.inAddress,
+                      !self.smartUndo.isRecentlyReverted(word),
+                      self.layoutManager.current() == source, !WordChecker.isKnownWord(word,language:source.rawValue),
+                      !Whitelist.words.contains(where: { $0.lowercased().hasPrefix(word.lowercased()) })
+                else { return }
+                let target: KeyboardLayout = source == .english ? .russian : .english
+                if self.autoCorrector.performCorrection(originalWrong:word,corrected:result,fromLayout:source,toLayout:target,
+                        playSound:UserDefaults.standard.bool(forKey: AppSettings.Keys.playSoundOnSwitch)) {
+                    self.setBuffer(result)
+                    self.lastCompleted = nil
+                    self.userTypedSinceCorrection = false
+                    self.manualWordPending = true
+                    self.lastLanguage = target
+                }
+            }
+        }
+    }
 
     /// Set to false the moment a correction fires and back to true on the
     /// next real user event. Reverts (Backspace or ⌥) are only safe while
@@ -98,6 +117,11 @@ final class KeyboardMonitor {
         self.permissions = permissions
         self.autoCorrector = autoCorrector
         self.layoutManager = layoutManager
+        autoCorrector.onRevert = { [weak self] original in
+            self?.smartUndo.remember(word: original)
+            self?.afterRevert(original: original)
+        }
+        autoCorrector.onAbort = { [weak self] in self?.resetContext() }
         autoCorrector.takeQueuedKeys = { [weak self] target in
             self?.drainQueuedKeys(for: target) ?? []
         }
@@ -182,8 +206,8 @@ final class KeyboardMonitor {
         runLoopSource = nil
         eventTap = nil
         tapRunLoop = nil
-        clearBuffer()
-        lastCompleted = nil
+        resetContext()
+        queuedKeys.removeAll()
         Diag.log("tap stopped")
     }
 
@@ -191,6 +215,8 @@ final class KeyboardMonitor {
 
     private func clearBuffer() {
         bufferLock.lock()
+        revision &+= 1
+        overflow = false
         typingBuffer.removeAll(keepingCapacity: true)
         bufferLock.unlock()
         manualWordPending = false
@@ -200,7 +226,8 @@ final class KeyboardMonitor {
         bufferLock.lock(); defer { bufferLock.unlock() }
         typingBuffer.append(s)
         if typingBuffer.count > bufferMaxLen {
-            typingBuffer.removeFirst(typingBuffer.count - bufferMaxLen)
+            overflow = true
+            typingBuffer.removeAll()
         }
     }
 
@@ -231,6 +258,7 @@ final class KeyboardMonitor {
         if !word.isEmpty {
             lastCompleted = (word, typed, Date())
         } else if var completed = lastCompleted {
+            guard completed.boundary.count < 8 else { lastCompleted = nil; return }
             completed.boundary += typed
             completed.at = Date()
             lastCompleted = completed
@@ -279,6 +307,7 @@ final class KeyboardMonitor {
 
         // Re-enable if the system disabled us.
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            resetContext()
             Diag.log("tap was disabled (\(type.rawValue)) — re-enabling")
             if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
             return Unmanaged.passUnretained(event)
@@ -293,35 +322,26 @@ final class KeyboardMonitor {
         // The user's own keystrokes, re-posted after a correction: track
         // them (buffer / last word) but never act on them — they were typed
         // in one burst together with the word that was just corrected.
+        revision &+= 1
+        if IsSecureEventInputEnabled() || AppIgnoreList.isFrontmostAppIgnored()
+            || Profiles.shared.mode == .disabled || Profiles.shared.inAddress {
+            resetContext()
+            return Unmanaged.passUnretained(event)
+        }
         if userData == AutoCorrector.replayEventUserData {
-            if type == .keyDown { handleReplayed(event: event) }
+            if type == .keyDown { handleReplayed(event:event) }
             return Unmanaged.passUnretained(event)
         }
-
-        // Pause completely while Secure Input is active.
-        // Bool(...) makes the call resilient to the Carbon importer surfacing
-        // this function as either Bool or DarwinBoolean across SDK versions.
-        if Bool(IsSecureEventInputEnabled()) {
-            clearBuffer()
-            lastCompleted = nil
-            optionTapCandidate = false
+        if [.leftMouseDown,.rightMouseDown,.otherMouseDown].contains(type) {
+            resetContext()
             return Unmanaged.passUnretained(event)
         }
-
-        // Pause if the focused app is on the ignore list.
-        if AppIgnoreList.isFrontmostAppIgnored() {
-            clearBuffer()
-            lastCompleted = nil
-            optionTapCandidate = false
-            return Unmanaged.passUnretained(event)
-        }
-
-        // While a correction is being posted, hold the user's keystrokes
-        // back: letting them through would interleave them with our
-        // synthetic backspaces ("привет" + a fast next letter → eaten or
-        // misplaced characters). The corrector replays them right after.
         if autoCorrector.isCorrecting {
-            optionTapCandidate = false
+            modifierTap.cancel()
+            if type == .keyDown && (event.flags.contains(.maskCommand) || event.flags.contains(.maskControl)) {
+                resetContext()
+                return Unmanaged.passUnretained(event)
+            }
             if type == .keyDown, queuedKeys.count < queuedKeysLimit {
                 queuedKeys.append((CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)),
                                    event.flags))
@@ -333,7 +353,7 @@ final class KeyboardMonitor {
         switch type {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             clearBuffer()
-            optionTapCandidate = false
+            modifierTap.cancel()
             lastCompleted = nil
             userTypedSinceCorrection = true
             return Unmanaged.passUnretained(event)
@@ -382,7 +402,7 @@ final class KeyboardMonitor {
     /// Bookkeeping for a replayed keystroke: same state updates as live
     /// typing, but no detection, no Smart Undo, no hotkeys.
     private func handleReplayed(event: CGEvent) {
-        optionTapCandidate = false
+        modifierTap.cancel()
         userTypedSinceCorrection = true
 
         let flags = event.flags
@@ -397,11 +417,11 @@ final class KeyboardMonitor {
             return
         }
         if Self.caretMovingKeys.contains(keyCode) {
-            clearBuffer()
-            lastCompleted = nil
+            resetContext()
             return
         }
         guard let typed = unicodeString(from: event), !typed.isEmpty else { return }
+        token.feed(typed)
         if isFunctionKeyText(typed) {
             clearBuffer()
             lastCompleted = nil
@@ -418,38 +438,13 @@ final class KeyboardMonitor {
     /// with no key or click in between. Combos (⌥+letter for special chars,
     /// ⌥-drag…) cancel the candidate via the keyDown / mouse handlers.
     private func handleFlagsChanged(event: CGEvent) {
-        let flags = event.flags
-        let optionDown = flags.contains(.maskAlternate)
-        let otherMods = flags.contains(.maskCommand)
-            || flags.contains(.maskControl)
-            || flags.contains(.maskShift)
-
-        if optionDown && !otherMods {
-            optionTapCandidate = true
-            optionDownAt = Date()
-        } else if !optionDown {
-            if optionTapCandidate,
-               let downAt = optionDownAt,
-               Date().timeIntervalSince(downAt) < 0.5 {
-                optionTapCandidate = false
-                optionDownAt = nil
-                handleOptionTap()
-            } else {
-                optionTapCandidate = false
-                optionDownAt = nil
-            }
-        } else {
-            // Option together with other modifiers — not a tap.
-            optionTapCandidate = false
+        if modifierTap.update(key:Int(event.getIntegerValueField(.keyboardEventKeycode)),
+                              flags:event.flags, now:ProcessInfo.processInfo.systemUptime,
+                              control: UserDefaults.standard.bool(forKey:"controlTap")) {
+            handleOptionTap()
         }
     }
 
-    /// Priority order:
-    ///  1. Revert a fresh auto-correction (only while nothing was typed
-    ///     after it — otherwise the backspaces would chew unrelated text).
-    ///  2. Convert the word currently being typed (buffer non-empty).
-    ///  3. Re-convert the last finished word; repeated taps toggle it
-    ///     back and forth.
     private func handleOptionTap() {
         guard UserDefaults.standard.bool(forKey: AppSettings.Keys.optionTapEnabled) else { return }
 
@@ -466,6 +461,7 @@ final class KeyboardMonitor {
             return
         }
 
+        guard !overflow, layoutManager.current() != nil else { return }
         let word = snapshotBuffer()
         if !word.isEmpty {
             Diag.log("⌥ tap: converting current word (\(word.count) chars)")
@@ -497,11 +493,6 @@ final class KeyboardMonitor {
     private func revert(_ last: AutoCorrector.LastCorrection) -> Bool {
         let original = last.originalWrongText
         guard autoCorrector.revertLastCorrection() else { return false }
-        // Remember the WRONG rendition — that is what is now on screen and
-        // what the detector must leave alone for a while.
-        smartUndo.remember(word: original)
-        Diag.logSensitive("reverted to '\(original + last.originalTrailing)'")
-        afterRevert(original: original)
         clearBuffer()
         // The restored text sits right before the caret again, so another
         // ⌥ tap converts it back (as a manual conversion).
@@ -552,9 +543,9 @@ final class KeyboardMonitor {
     /// after the second revert of the same word (if auto-learn is enabled),
     /// otherwise show the "add to Dictionary?" toast.
     private func afterRevert(original: String) {
-        let count = smartUndo.registerRevert(word: original)
         let autoLearn = UserDefaults.standard.bool(forKey: AppSettings.Keys.autoLearnEnabled)
-        if autoLearn && count >= 2 {
+        let count = autoLearn ? smartUndo.registerRevert(word: original) : 0
+        if count >= 2 {
             Whitelist.add(original)
             Diag.log("auto-learn: word added to Dictionary after \(count) reverts")
             UndoToastWindow.shared.showAutoAdded(word: original)
@@ -579,20 +570,19 @@ final class KeyboardMonitor {
         // Any real key press cancels a pending ⌥ tap and marks that typing
         // happened after the last correction. `hadTyped` preserves the state
         // as it was BEFORE this key for the Backspace-revert safety check.
-        optionTapCandidate = false
+        modifierTap.cancel()
         let hadTyped = userTypedSinceCorrection
         userTypedSinceCorrection = true
 
         // ⌥⇧R — convert the currently selected text to the other layout.
-        if Int(keyCode) == kVK_ANSI_R,
-           event.flags.contains(.maskAlternate),
-           event.flags.contains(.maskShift),
-           !event.flags.contains(.maskCommand),
-           !event.flags.contains(.maskControl),
-           UserDefaults.standard.bool(forKey: AppSettings.Keys.convertSelectionEnabled) {
-            clearBuffer()
-            lastCompleted = nil
-            SelectionConverter.convertSelection(layoutManager: layoutManager)
+        let chord = event.flags.intersection([.maskAlternate,.maskShift,.maskControl,.maskCommand])
+        let configured = UserDefaults.standard.string(forKey:"selectionKey") ?? "R"
+        let selectionCode = ["R":kVK_ANSI_R,"L":kVK_ANSI_L,"K":kVK_ANSI_K][configured] ?? kVK_ANSI_R
+        let changeCase = Int(keyCode) == kVK_ANSI_U && UserDefaults.standard.bool(forKey:"caseShortcut")
+        if chord == [.maskAlternate,.maskShift], changeCase ||
+           (Int(keyCode) == selectionCode && UserDefaults.standard.bool(forKey:AppSettings.Keys.convertSelectionEnabled)) {
+            resetContext()
+            SelectionConverter.convertSelection(layoutManager:layoutManager, changeCase:changeCase)
             return nil
         }
 
@@ -602,8 +592,7 @@ final class KeyboardMonitor {
         if event.flags.contains(.maskCommand)
             || event.flags.contains(.maskControl)
             || event.flags.contains(.maskAlternate) {
-            clearBuffer()
-            lastCompleted = nil
+            resetContext()
             return Unmanaged.passUnretained(event)
         }
 
@@ -614,7 +603,9 @@ final class KeyboardMonitor {
         // newline — by the corrector after retyping.
         if Int(keyCode) == kVK_Return || Int(keyCode) == kVK_ANSI_KeypadEnter {
             let word = snapshotBuffer()
-            let skip = manualWordPending
+            let skip = manualWordPending || overflow || token.blocked
+            autoCorrector.invalidateUndo()
+            token = .init()
             clearBuffer()
             lastCompleted = nil
             if UserDefaults.standard.bool(forKey: AppSettings.Keys.correctOnEnter),
@@ -629,8 +620,7 @@ final class KeyboardMonitor {
         // Bail-out keys: reset the buffer and pass through. They all move
         // the caret, so the last finished word is no longer reachable.
         if Self.caretMovingKeys.contains(Int(keyCode)) {
-            clearBuffer()
-            lastCompleted = nil
+            resetContext()
             return Unmanaged.passUnretained(event)
         }
 
@@ -657,8 +647,7 @@ final class KeyboardMonitor {
         // (U+F700…). They are not text: treating them as a word boundary
         // would let a correction eat the key and type that glyph instead.
         if let typed, isFunctionKeyText(typed) {
-            clearBuffer()
-            lastCompleted = nil
+            resetContext()
             return Unmanaged.passUnretained(event)
         }
 
@@ -670,7 +659,14 @@ final class KeyboardMonitor {
         // the focused app first, our backspaces would chew through it and
         // (N-1) characters of the wrong word, leaving the first letter as
         // residue (the "gпривет" / "rкакая" bug from real-world testing).
+        let skip = overflow || token.blocked
+        if let typed { token.feed(typed) }
         if let typed, isWordBoundary(typed) {
+            if skip || token.blocked {
+                clearBuffer()
+                lastCompleted = nil
+                return Unmanaged.passUnretained(event)
+            }
             let word = snapshotBuffer()
             if !word.isEmpty && !manualWordPending {
                 Diag.logSensitive("boundary '\(typed)' after word '\(word)'")
@@ -689,6 +685,7 @@ final class KeyboardMonitor {
         // Otherwise accumulate the keystroke into the buffer.
         if let typed, !typed.isEmpty {
             append(typed)
+            liveCandidate()
         }
 
         return Unmanaged.passUnretained(event)
@@ -704,8 +701,9 @@ final class KeyboardMonitor {
     @discardableResult
     private func evaluate(word: String, trailing: String,
                           trailingKey: (code: CGKeyCode, flags: CGEventFlags)? = nil) -> Bool {
+        guard Profiles.shared.mode.automatic, !overflow, WordChecker.healthy else { return false }
         // Phase 7 — whitelist check.
-        let whitelist = UserDefaults.standard.stringArray(forKey: AppSettings.Keys.whitelistWords) ?? []
+        let whitelist = Whitelist.words
         if whitelist.contains(where: { $0.caseInsensitiveCompare(word) == .orderedSame }) {
             return false
         }
@@ -750,7 +748,8 @@ final class KeyboardMonitor {
         // The buffer content itself is unambiguous: if every letter is
         // Latin, the user was physically in EN when typing the word. If
         // every letter is Cyrillic, they were in RU. We trust that.
-        let systemLayout = layoutManager.current()
+        guard let known = layoutManager.current() else { return false }
+        let systemLayout: KeyboardLayout? = known
         let layout: KeyboardLayout
         if let derived = layoutFromBufferScript(word) {
             if let sys = systemLayout, sys != derived {
@@ -767,6 +766,7 @@ final class KeyboardMonitor {
         let verdict = LayoutDetector.analyze(word: word, current: layout)
         switch verdict {
         case .looksCorrect:
+            lastLanguage = layout
             Diag.logSensitive("'\(word)' looks fine in \(layout.rawValue)")
             return false
         case .looksWrong(let suggested, let target):
@@ -787,6 +787,7 @@ final class KeyboardMonitor {
                 trailingKey: trailingKey
             ) else { return false }
             userTypedSinceCorrection = false
+            lastLanguage = target
             return true
         }
     }

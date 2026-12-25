@@ -13,23 +13,16 @@ SRC="${HERE}/Sources/AutoSwitcher"
 OUT="$(mktemp -d "${TMPDIR:-/tmp}/autoswitcher-tests.XXXXXX")"
 trap 'rm -rf "${OUT}"' EXIT
 
-swiftc -O -o "${OUT}/detector_tests" \
-    "${SRC}/Core/LayoutDetector.swift" \
-    "${SRC}/Core/WordChecker.swift" \
-    "${SRC}/Core/LayoutManager.swift" \
-    "${SRC}/Core/SelectionConverter.swift" \
-    "${SRC}/Core/AutoCorrector.swift" \
-    "${SRC}/Core/UpdateChecker.swift" \
-    "${SRC}/Models/Stats.swift" \
-    "${SRC}/Models/AppSettings.swift" \
-    "${SRC}/Models/Localization.swift" \
-    "${SRC}/Diagnostics.swift" \
-    "${HERE}/scripts/tests/main.swift"
+swiftc -O -o "$OUT/detector_tests" \
+    "$SRC"/Core/*.swift "$SRC"/Models/*.swift \
+    "$SRC"/Views/*.swift "$SRC"/Permissions/*.swift \
+    "$SRC/Diagnostics.swift" "$HERE/scripts/tests/main.swift"
 
+if [[ "${1:-}" == "--quiet" ]]; then quiet=true; shift; else quiet=false; fi
 status=0
-"${OUT}/detector_tests" > "${OUT}/report.txt" 2>/dev/null || status=$?
+"${OUT}/detector_tests" "$@" > "${OUT}/report.txt" 2>/dev/null || status=$?
 
-if [[ "${1:-}" == "--quiet" ]]; then
+if $quiet; then
     grep -E "FAIL|got:|PASSED" "${OUT}/report.txt" || true
 else
     cat "${OUT}/report.txt"

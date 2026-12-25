@@ -29,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     // MARK: - Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Diag.beginSession()
         // The previous session's file is rotated to debug.log.prev by the
         // first Diag.log call of this process (see Diag.rotateOnce).
         Diag.log("=== AutoSwitcher launched ===")
@@ -49,6 +50,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
         // Warm the frontmost-app / ignore-list cache before the tap starts.
         AppIgnoreList.startObserving()
+        Profiles.shared.onReset = { [weak self] in self?.keyboardMonitor.resetContext() }
+        Profiles.shared.start(layoutManager)
+        WordChecker.probe()
 
         // Build the EN↔RU character table from the user's real layouts
         // before the first keystroke is analysed. (`current()` first, so the
@@ -147,7 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     private func startEngineIfReady() {
         let enabled = UserDefaults.standard.object(forKey: AppSettings.Keys.engineEnabled) as? Bool ?? true
         let paused = PauseManager.shared.isPaused
-        let shouldRun = enabled && !paused
+        let shouldRun = enabled && !paused && permissionsManager.isTrusted
         // This fires on EVERY UserDefaults change (including the stats
         // counters after each correction) — log only actual transitions to
         // keep the diagnostics file readable.
@@ -157,8 +161,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             Diag.log("startEngineIfReady — enabled=\(enabled) paused=\(paused) AX=\(ax) IM=\(imOK)")
         }
         if shouldRun {
-            // Try to install the tap regardless of TCC reporting. If AX is
-            // truly missing, CGEvent.tapCreate returns nil and we log that.
             keyboardMonitor.start()
         } else {
             keyboardMonitor.stop()

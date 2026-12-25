@@ -144,19 +144,6 @@ EOF
         -P autoswitcher \
         -T /usr/bin/codesign >/dev/null
 
-    # macOS 10.12+ keychain partitioning: the imported private key gets a
-    # "partition list" that defaults to only allow the keychain owner. Without
-    # this, codesign triggers a GUI password prompt on every build. Adding
-    # apple-tool:,apple:,codesign: makes codesign able to use the key silently.
-    security set-key-partition-list \
-        -S "apple-tool:,apple:,codesign:" \
-        -k "$(security default-keychain -d user | tr -d ' "\n')" \
-        "${HOME}/Library/Keychains/login.keychain-db" 2>/dev/null || \
-    security set-key-partition-list \
-        -S "apple-tool:,apple:,codesign:" \
-        -s -k "" \
-        "${HOME}/Library/Keychains/login.keychain-db" 2>/dev/null || true
-
     # Mark the certificate as trusted for codeSigning so codesign doesn't
     # complain about "untrusted root".
     security add-trusted-cert -p codeSign \
@@ -189,7 +176,7 @@ if [[ "${SIGN}" == "auto" ]]; then
 fi
 
 if [[ "${SIGN}" == "stable" ]]; then
-    ensure_self_signed_cert
+    if ! has_identity; then ensure_self_signed_cert; fi
     echo "==> Code-signing with '${SIGN_CN}'"
     codesign --force --deep \
         --sign "${SIGN_CN}" \

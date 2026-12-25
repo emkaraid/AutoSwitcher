@@ -59,6 +59,7 @@ enum AppSettings {
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
             Keys.engineEnabled: true,
+            "protectTechnical":true, "prefixLength":4, "typingMode":"careful", "selectionKey":"R",
             // Off by default: a Backspace right after a correction is just as
             // often "delete that space / fix the comma" as "undo", and an
             // unwanted revert is worse than none. ⌥ tap is the explicit undo.
@@ -85,6 +86,16 @@ enum AppSettings {
 /// toast, the auto-learn path and the Dictionary settings tab so all writers
 /// share one dedupe/sort policy.
 enum Whitelist {
+    static var words: [String] {
+        UserDefaults.standard.stringArray(forKey:AppSettings.Keys.whitelistWords) ?? []
+    }
+    static func merge(_ items: [String], removing: Set<String> = []) {
+        var seen = Set<String>()
+        let list = (words + items).map { $0.trimmingCharacters(in:.whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !removing.contains($0) && seen.insert($0.lowercased()).inserted }
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        UserDefaults.standard.set(list,forKey:AppSettings.Keys.whitelistWords)
+    }
     static func add(_ word: String) {
         let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }

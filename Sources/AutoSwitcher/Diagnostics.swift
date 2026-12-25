@@ -1,18 +1,3 @@
-//
-//  Diagnostics.swift
-//  AutoSwitcher
-//
-//  Bullet-proof logging that goes to BOTH:
-//    - NSLog (unified log / Console.app)
-//    - ~/Library/Logs/AutoSwitcher/debug.log (Apple-standard per-user logs
-//      directory; visible in Console.app and Finder, survives reboot)
-//
-//  Why both: NSLog visibility in `log stream` depends on the unified-log
-//  level (info vs default), on whether the user has the right filter, and
-//  on whether other tools are buffering output. A plain log file always
-//  works, doesn't require admin tools, and survives across restarts.
-//
-
 import Foundation
 
 enum Diag {
@@ -39,66 +24,44 @@ enum Diag {
 
     private static let queue = DispatchQueue(label: "com.autoswitcher.diag", qos: .utility)
 
-    /// PRIVACY: lines that contain the user's actual typed words go through
-    /// logSensitive() and are dropped unless the user has explicitly enabled
-    /// verbose logging in Settings. The default log carries only technical
-    /// events (tap lifecycle, permission changes, correction counts).
-    static var verboseEnabled: Bool {
-        UserDefaults.standard.bool(forKey: AppSettings.Keys.verboseLogging)
+    private static var expiry: Date?
+    static var verboseEnabled: Bool { (expiry ?? .distantPast) > Date() }
+    static func beginSession() {
+        UserDefaults.standard.removeObject(forKey: AppSettings.Keys.verboseLogging)
     }
-
-    /// Log a line that includes typed-text content. No-op unless the user
-    /// opted into verbose logging.
-    static func logSensitive(_ message: String) {
+    static func setDetailed(_ on: Bool) { expiry = on ? Date().addingTimeInterval(600) : nil }
+    static func logSensitive(_ message: @autoclosure () -> String) {
+        // Never persist input, including in the unified log. Detailed mode counts decisions.
         guard verboseEnabled else { return }
-        log(message)
+        let line = message()
+        let category = line.hasPrefix("boundary ") ? "boundary" :
+            line.hasPrefix("skip ") ? "skipped" : line.hasPrefix("CORRECT ") ? "converted" : "other"
+        log("decision "+category)
     }
-
-    /// One-time per process: rotate the previous session's log to
-    /// debug.log.prev instead of truncating it. Keeps the trail of a
-    /// crashed session available for one more launch, and preserves the
-    /// lines logged during singleton init (before the app delegate runs).
-    private static let rotateOnce: Void = {
-        let fm = FileManager.default
-        let prev = path + ".prev"
-        if fm.fileExists(atPath: path) {
-            try? fm.removeItem(atPath: prev)
-            try? fm.moveItem(atPath: path, toPath: prev)
-        }
-    }()
-
-    /// Append a line. Safe from any thread.
-    ///
-    /// Writes are dispatched to a serial utility queue, but each write
-    /// flushes and closes the file handle so that if the process crashes
-    /// the log up to the last completed call survives on disk. This is
-    /// critical for debugging engine crashes — we need to see the LAST
-    /// few entries even if the process never gets a chance to finish
-    /// the next dispatch.
-    static func log(_ message: String) {
-        let line = "\(isoFormatter.string(from: Date()))  \(message)\n"
-        // NSLog: unified log path. The message must be an ARGUMENT, never
-        // the format string: a typed "%" (verbose mode logs words) or an
-        // error description containing "%@" would otherwise be parsed as a
-        // format specifier — garbage output at best, a crash at worst.
-        NSLog("AutoSwitcher: %@", message)
-        // File path: append + sync. We use a sync barrier inside the queue
-        // for the actual fsync so concurrent log calls don't interleave,
-        // but the queue dispatch itself stays async so the caller doesn't
-        // block.
+    static func clear() {
         queue.async {
-            _ = rotateOnce
-            guard let data = line.data(using: .utf8) else { return }
-            if let fh = FileHandle(forWritingAtPath: path) {
-                defer { try? fh.close() }
-                _ = try? fh.seekToEnd()
-                fh.write(data)
-                // Force the bytes onto disk so a subsequent crash doesn't
-                // wipe the last few log lines from the kernel write buffer.
-                try? fh.synchronize()
-            } else {
-                try? line.write(toFile: path, atomically: false, encoding: .utf8)
+            for file in [path,path+".prev"] { try? FileManager.default.removeItem(atPath:file) }
+        }
+    }
+    private static var rotated = false
+    static func log(_ message: String) {
+        guard Bundle.main.bundleIdentifier == "com.autoswitcher.app" else { return }
+        let date = Date()
+        queue.async {
+            let fm = FileManager.default
+            let size = (try? fm.attributesOfItem(atPath:path)[.size] as? NSNumber)?.intValue ?? 0
+            if !rotated || size > 512*1024 {
+                if fm.fileExists(atPath:path) {
+                    try? fm.removeItem(atPath:path+".prev")
+                    try? fm.moveItem(atPath:path,toPath:path+".prev")
+                }
+                rotated = true
             }
+            let data = Data((isoFormatter.string(from:date)+"  "+message+"\n").utf8)
+            if let fh = FileHandle(forWritingAtPath:path) {
+                defer { try? fh.close() }
+                do { try fh.seekToEnd(); try fh.write(contentsOf:data) } catch { return }
+            } else { fm.createFile(atPath:path,contents:data,attributes:[.posixPermissions:0o600]) }
         }
     }
 }

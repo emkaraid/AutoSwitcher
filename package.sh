@@ -28,7 +28,6 @@ fi
 # into the DMG and break the code signature for downloaders.
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/autoswitcher-dmg.XXXXXX")"
 trap 'rm -rf "${STAGE}"' EXIT
-rm -rf dist
 mkdir -p dist
 ditto "${APP_NAME}.app" "${STAGE}/${APP_NAME}.app"
 xattr -cr "${STAGE}/${APP_NAME}.app" 2>/dev/null || true

@@ -14,7 +14,7 @@ final class SmartUndoManager {
 
     private let window: TimeInterval = 2.0
     private let lock = NSLock()
-    private var recentlyRevertedWords: [String: Date] = [:]
+    private var recentlyRevertedWords: [Int: Date] = [:]
     private let recentMemory: TimeInterval = 30
 
     /// Should the next backspace, posted by the user, be eaten and translated
@@ -28,7 +28,7 @@ final class SmartUndoManager {
     /// re-correct it on the next keystroke.
     func remember(word: String) {
         lock.lock(); defer { lock.unlock() }
-        recentlyRevertedWords[word] = Date()
+        recentlyRevertedWords[word.hashValue] = Date()
         // Garbage-collect old entries.
         let cutoff = Date().addingTimeInterval(-recentMemory)
         recentlyRevertedWords = recentlyRevertedWords.filter { $0.value > cutoff }
@@ -36,7 +36,7 @@ final class SmartUndoManager {
 
     func isRecentlyReverted(_ word: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard let when = recentlyRevertedWords[word] else { return false }
+        guard let when = recentlyRevertedWords[word.hashValue] else { return false }
         return Date().timeIntervalSince(when) <= recentMemory
     }
 
@@ -46,15 +46,16 @@ final class SmartUndoManager {
     /// reverted twice within `learnWindow` the engine auto-adds it to the
     /// Dictionary (if the auto-learn preference is on). The window matters:
     /// two accidental reverts a quarter of an hour apart are not a pattern.
-    private var revertTimes: [String: [Date]] = [:]
+    private var revertTimes: [Int: [Date]] = [:]
     private let learnWindow: TimeInterval = 10 * 60
 
     /// Record one more revert of `word` and return how many reverts of it
     /// happened within the learning window (including this one).
     func registerRevert(word: String) -> Int {
         lock.lock(); defer { lock.unlock() }
-        let key = word.lowercased()
+        let key = word.lowercased().hashValue
         let cutoff = Date().addingTimeInterval(-learnWindow)
+        revertTimes = revertTimes.filter { ($0.value.last ?? .distantPast) > cutoff }
         var times = (revertTimes[key] ?? []).filter { $0 > cutoff }
         times.append(Date())
         revertTimes[key] = times

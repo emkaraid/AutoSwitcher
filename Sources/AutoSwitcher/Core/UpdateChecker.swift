@@ -1,22 +1,3 @@
-//
-//  UpdateChecker.swift
-//  AutoSwitcher
-//
-//  Manual "Check for Updates…" from the menu. One GET to the GitHub
-//  Releases API, a version compare, and an alert with a Download button
-//  that hands the DMG's direct download link to the browser.
-//
-//  Why the direct link and not the release web page: the page is heavy
-//  and loads its file list in a separate request, which GitHub regularly
-//  answers with "This page is taking too long to load". The asset URL
-//  (taken from the same API response that told us an update exists) is
-//  served straight from GitHub's CDN.
-//
-//  Privacy note: this is the ONLY network request the app can make, and it
-//  happens exclusively when the user clicks the menu item — never in the
-//  background.
-//
-
 import AppKit
 import Foundation
 
@@ -35,9 +16,9 @@ enum UpdateChecker {
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 15
 
-        URLSession.shared.dataTask(with: request) { data, _, error in
+        URLSession.shared.dataTask(with: request) { data, response, error in
             var outcome: Outcome = .error
-            if error == nil,
+            if error == nil, (response as? HTTPURLResponse)?.statusCode == 200,
                let data,
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let tag = json["tag_name"] as? String {
@@ -59,7 +40,11 @@ enum UpdateChecker {
                name.lowercased().hasSuffix(".dmg"),
                let link = asset["browser_download_url"] as? String,
                let url = URL(string: link),
-               url.scheme == "https" {
+               url.scheme == "https", url.host == "github.com",
+               let tag = release["tag_name"] as? String,
+               tag.range(of: #"^v[0-9]+\.[0-9]+\.[0-9]+$"#,options:.regularExpression) != nil,
+               name == "AutoSwitcher-" + tag.dropFirst() + ".dmg",
+               link == "https://github.com/emkaraid/AutoSwitcher/releases/download/"+tag+"/"+name {
                 return url
             }
         }
@@ -96,11 +81,17 @@ enum UpdateChecker {
         case .updateAvailable(let version, let download):
             Diag.log("update check: \(version) available (current \(currentVersion))")
             alert.messageText = l10n.t("upd.available", version)
-            alert.informativeText = l10n.t("upd.availableInfo", currentVersion)
+            if download != nil {
+                alert.informativeText = l10n.isRussian ? "Установлена версия \(currentVersion). После проверки подписи приложение перезапустится." : "Installed version \(currentVersion). AutoSwitcher will restart after verifying the signature."
+                alert.addButton(withTitle:l10n.isRussian ? "Установить" : "Install")
+            }
             alert.addButton(withTitle: l10n.t("upd.download"))
             alert.addButton(withTitle: l10n.t("upd.later"))
             NSApp.activate(ignoringOtherApps: true)
-            if alert.runModal() == .alertFirstButtonReturn {
+            let choice = alert.runModal()
+            if choice == .alertFirstButtonReturn, let download {
+                VerifiedUpdate.install(download,version:version)
+            } else if choice == (download == nil ? .alertFirstButtonReturn : .alertSecondButtonReturn) {
                 // Direct DMG link when the release has one; the page otherwise.
                 NSWorkspace.shared.open(download ?? releasesPage)
             }

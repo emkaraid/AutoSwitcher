@@ -34,6 +34,10 @@ final class LayoutState: ObservableObject {
             object: nil
         )
 
+        DistributedNotificationCenter.default().addObserver(self,selector:#selector(inputSourceChanged),
+            name:NSNotification.Name("com.apple.Carbon.TISNotifyEnabledKeyboardInputSourcesChanged"),object:nil)
+        NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didActivateApplicationNotification,
+            object:nil,queue:.main) { [weak self] _ in self?.inputSourceChanged() }
         NotificationCenter.default.addObserver(
             forName: .autoSwitcherDidCorrect,
             object: nil,
@@ -71,6 +75,7 @@ final class LayoutState: ObservableObject {
     /// menu-bar flag then shows the wrong language until the next switch.
     /// Re-reading a few times over ~half a second closes that window.
     @objc private func inputSourceChanged() {
+        layoutManager.invalidateSources()
         for delay in [0.0, 0.15, 0.5] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 self?.refresh()
@@ -82,6 +87,8 @@ final class LayoutState: ObservableObject {
         let now = layoutManager.current()
         if now != current {
             current = now
+            Profiles.shared.changed(now)
+            Diag.log("Source changed to " + (now?.rawValue ?? "other"))
         }
         // The user may have switched between variants of a language
         // ("Russian" ↔ "Russian – PC") or enabled a new layout: keep the

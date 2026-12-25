@@ -11,16 +11,9 @@ import AppKit
 
 struct PreferencesView: View {
     @AppStorage(AppSettings.Keys.engineEnabled)         private var engineEnabled: Bool = true
-    @AppStorage(AppSettings.Keys.smartUndoEnabled)      private var smartUndoEnabled: Bool = false
-    @AppStorage(AppSettings.Keys.playSoundOnSwitch)     private var playSound: Bool = false
-    @AppStorage(AppSettings.Keys.ignoreWordsWithDigits) private var ignoreDigits: Bool = true
-    @AppStorage(AppSettings.Keys.launchAtLogin)         private var launchAtLogin: Bool = false
-    @AppStorage(AppSettings.Keys.askBeforeAddToDict)    private var askBeforeAddToDict: Bool = true
-    @AppStorage(AppSettings.Keys.optionTapEnabled)      private var optionTapEnabled: Bool = true
-    @AppStorage(AppSettings.Keys.correctOnEnter)        private var correctOnEnter: Bool = false
-    @AppStorage(AppSettings.Keys.convertSelectionEnabled) private var convertSelection: Bool = true
-    @AppStorage(AppSettings.Keys.autoLearnEnabled)      private var autoLearn: Bool = false
-    @AppStorage(AppSettings.Keys.verboseLogging)        private var verboseLogging: Bool = false
+    @AppStorage(AppSettings.Keys.launchAtLogin) private var launchAtLogin = false
+    @AppStorage(AppSettings.Keys.playSoundOnSwitch) private var playSound = false
+    @AppStorage("showCaretLanguage") private var badge = false
 
     @EnvironmentObject private var permissions: PermissionsManager
     @ObservedObject private var l10n = L10n.shared
@@ -45,20 +38,8 @@ struct PreferencesView: View {
                     .onChange(of: launchAtLogin) { newValue in
                         LoginItemManager.setEnabled(newValue)
                     }
-                Toggle(l10n.t("prefs.smartUndo"), isOn: $smartUndoEnabled)
-                Toggle(l10n.t("prefs.optionTap"), isOn: $optionTapEnabled)
-                Toggle(l10n.t("prefs.convertSelection"), isOn: $convertSelection)
-                Toggle(l10n.t("prefs.correctOnEnter"), isOn: $correctOnEnter)
-                Toggle(l10n.t("prefs.askAdd"), isOn: $askBeforeAddToDict)
-                Toggle(l10n.t("prefs.autoLearn"), isOn: $autoLearn)
-                Toggle(l10n.t("prefs.playSound"), isOn: $playSound)
-                Toggle(l10n.t("prefs.ignoreDigits"), isOn: $ignoreDigits)
-            } header: {
-                Text(l10n.t("prefs.behavior"))
-            } footer: {
-                Text(l10n.t("prefs.footer"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Toggle(l10n.t("prefs.playSound"), isOn:$playSound)
+                Toggle(l10n.isRussian ? "Показывать язык у курсора" : "Show language at the caret",isOn:$badge)
             }
 
             Section(l10n.t("perm.section")) {
@@ -86,24 +67,6 @@ struct PreferencesView: View {
                 }
             }
 
-            Section {
-                Toggle(l10n.t("prefs.verboseLog"), isOn: $verboseLogging)
-                HStack {
-                    Button(l10n.t("prefs.openLog")) {
-                        let url = URL(fileURLWithPath: Diag.path)
-                        if !NSWorkspace.shared.open(url) {
-                            NSWorkspace.shared.activateFileViewerSelecting([url])
-                        }
-                    }
-                    Spacer()
-                }
-            } header: {
-                Text(l10n.t("prefs.diagnostics"))
-            } footer: {
-                Text(l10n.t("prefs.logFooter"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
         }
         .formStyle(.grouped)
         .onAppear {

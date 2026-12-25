@@ -18,7 +18,6 @@ enum SelectionConverter {
     /// One conversion at a time: a second ⌥⇧R while the first is still
     /// juggling the clipboard would snapshot OUR temporary content and
     /// "restore" that, losing the user's real clipboard.
-    private static let busyLock = NSLock()
     private static var busy = false
 
     /// Pure conversion logic (unit-tested): decide the dominant script of
@@ -40,86 +39,70 @@ enum SelectionConverter {
         return (LayoutDetector.convert(text, from: from, to: to), to)
     }
 
-    /// Full copy-convert-paste dance. Runs on a background queue; the
-    /// synthesized ⌘C/⌘V events are tagged with the corrector sentinel so
-    /// our own tap ignores them.
-    static func convertSelection(layoutManager: LayoutManager) {
-        busyLock.lock()
-        if busy {
-            busyLock.unlock()
-            return
-        }
-        busy = true
-        busyLock.unlock()
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer {
-                busyLock.lock()
-                busy = false
-                busyLock.unlock()
-            }
-            let pb = NSPasteboard.general
-            let saved = snapshot(pb)
-            let beforeCount = pb.changeCount
-
-            // The user is physically still holding ⌥⇧ from the shortcut.
-            // Posting ⌘C now would reach the app as ⌘⌥⇧C (hardware modifiers
-            // merge with synthetic ones) and may trigger a different command.
-            waitForModifiersReleased()
-
-            postShortcut(virtualKey: CGKeyCode(kVK_ANSI_C))
-
-            // Wait for the frontmost app to publish the selection (max 600 ms).
-            var waited: TimeInterval = 0
-            while pb.changeCount == beforeCount && waited < 0.6 {
-                Thread.sleep(forTimeInterval: 0.05)
-                waited += 0.05
-            }
-
-            // Nothing selected → the app didn't touch the clipboard, and
-            // neither may we.
-            guard pb.changeCount != beforeCount else {
-                Diag.log("⌥⇧R: nothing selected")
-                return
-            }
-            guard let selection = pb.string(forType: .string),
-                  !selection.isEmpty,
-                  let (converted, target) = convertDominant(selection) else {
-                Diag.log("⌥⇧R: no convertible selection")
-                restore(pb, saved)
-                return
-            }
-
-            pb.clearContents()
-            pb.setString(converted, forType: .string)
-            waitForModifiersReleased()
-            postShortcut(virtualKey: CGKeyCode(kVK_ANSI_V))
-            Thread.sleep(forTimeInterval: 0.25)
-
-            // Follow the text: the user clearly wants to continue in the
-            // target layout.
-            layoutManager.switchTo(target)
-
-            Thread.sleep(forTimeInterval: 0.15)
-            restore(pb, saved)
-            Diag.log("⌥⇧R: selection converted to \(target.rawValue) (\(converted.count) chars)")
-        }
+    static func changeRegister(_ value: String) -> String {
+        value == value.uppercased() ? value.lowercased() : value.uppercased()
     }
 
-    /// Block (max 1 s) until the user releases all modifier keys so our
-    /// synthetic ⌘C/⌘V are not polluted by physically held ⌥⇧.
-    private static func waitForModifiersReleased(timeout: TimeInterval = 1.0) {
-        var waited: TimeInterval = 0
-        while waited < timeout {
-            let flags = CGEventSource.flagsState(.combinedSessionState)
-            if !flags.contains(.maskAlternate),
-               !flags.contains(.maskShift),
-               !flags.contains(.maskCommand),
-               !flags.contains(.maskControl) {
-                return
+    static func convertSelection(layoutManager: LayoutManager, changeCase: Bool = false) {
+        guard !busy, let focus = Focus.capture() else { return }
+        busy = true
+        func convert(_ string: String) -> (String, KeyboardLayout?)? {
+            if changeCase { return (changeRegister(string),nil) }
+            guard let r = convertDominant(string), layoutManager.available(r.target) else { return nil }
+            return (r.converted,r.target)
+        }
+        let range = focus.selectedRange
+        if let range, range.length == 0 { busy = false; return }
+        if let range, let field = focus.field, let original = focus.text(range), focus.canSet(kAXSelectedTextAttribute) {
+            defer { busy = false }
+            guard let (replacement,target) = convert(original), focus.valid(),
+                  focus.selectedRange?.location == range.location, focus.selectedRange?.length == range.length,
+                  AXUIElementSetAttributeValue(field,kAXSelectedTextAttribute as CFString,replacement as CFString) == .success else { return }
+            if let target { layoutManager.switchTo(target) }
+            return
+        }
+        // Clipboard fallback for controls without AXSelectedText. Work only on main.
+        let pb = NSPasteboard.general
+        func whenReleased(_ remaining: Int = 50, _ body: @escaping () -> Void) {
+            guard remaining > 0, focus.valid() else { busy = false; return }
+            if CGEventSource.flagsState(.combinedSessionState).intersection([.maskAlternate,.maskShift,.maskControl,.maskCommand]).isEmpty {
+                body()
+            } else {
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.02) { whenReleased(remaining-1, body) }
             }
-            Thread.sleep(forTimeInterval: 0.02)
-            waited += 0.02
+        }
+        whenReleased {
+            let count = pb.changeCount
+            let saved = snapshot(pb)
+            guard count == pb.changeCount, focus.valid() else { busy = false; return }
+            postShortcut(virtualKey: CGKeyCode(kVK_ANSI_C))
+            func waitForCopy(_ attempts: Int) {
+                guard focus.valid() else { busy = false; return }
+                if pb.changeCount == count && attempts > 0 {
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.04) { waitForCopy(attempts-1) }
+                    return
+                }
+                let copied = pb.changeCount
+                guard copied != count, let selection=pb.string(forType:.string), !selection.isEmpty,
+                      let (out,target) = convert(selection), focus.valid(), pb.changeCount == copied else {
+                    if copied != count && pb.changeCount == copied { restore(pb,saved) }
+                    busy=false
+                    return
+                }
+                whenReleased {
+                    guard pb.changeCount == copied, focus.valid() else { busy=false; return }
+                    pb.clearContents()
+                    guard pb.setString(out,forType:.string) else { restore(pb,saved); busy=false; return }
+                    let ours = pb.changeCount
+                    postShortcut(virtualKey: CGKeyCode(kVK_ANSI_V))
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.4) {
+                        if pb.changeCount == ours { restore(pb,saved) }
+                        if let target, focus.valid() { layoutManager.switchTo(target) }
+                        busy=false
+                    }
+                }
+            }
+            waitForCopy(15)
         }
     }
 
@@ -156,6 +139,6 @@ enum SelectionConverter {
             up.setIntegerValueField(.eventSourceUserData, value: AutoCorrector.syntheticEventUserData)
             up.post(tap: .cghidEventTap)
         }
-        Thread.sleep(forTimeInterval: 0.03)
+
     }
 }

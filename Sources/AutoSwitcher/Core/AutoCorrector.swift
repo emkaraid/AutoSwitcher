@@ -1,18 +1,3 @@
-//
-//  AutoCorrector.swift
-//  AutoSwitcher
-//
-//  Phase 5: Performs the "delete N chars → switch layout → retype" dance
-//  using synthesized CGEvents. Posts events with a brief sleep between them
-//  so the focused app has time to settle and we don't race ourselves.
-//
-//  Type-ahead: a correction takes ~0.1 s, and fast typists keep going. The
-//  KeyboardMonitor swallows physical keystrokes while `isCorrecting` is set
-//  and hands them back here; we replay them right after our own events, in
-//  order, rendered in the layout we just switched to. Without this the
-//  user's keys interleave with our backspaces and the text gets corrupted.
-//
-
 import Foundation
 import CoreGraphics
 import AppKit
@@ -87,191 +72,116 @@ final class AutoCorrector {
         self.layoutManager = layoutManager
     }
 
-    /// Run the correction sequence. `originalWrong` is the literal text the
-    /// user typed and `originalTrailing` the boundary they typed after it
-    /// (kept so a revert restores exactly what was typed); `corrected` is
-    /// the rendition in the target layout. `trailingKey` (Return for
-    /// correct-on-Enter) is re-pressed with its original modifiers after the
-    /// corrected text — the caller ate the physical key event.
-    /// Performed on a background queue to avoid blocking the event tap.
-    /// Returns false when another correction is still running.
+    private var lastFocus: Focus?
+    func invalidateUndo() {
+        lock.lock()
+        _lastCorrection = nil
+        lock.unlock()
+        lastFocus = nil
+    }
+    var onAbort: (() -> Void)?
+    var onRevert: ((String) -> Void)?
     @discardableResult
-    func performCorrection(originalWrong: String,
-                           originalTrailing: String = "",
-                           corrected: String,
-                           fromLayout: KeyboardLayout,
-                           toLayout: KeyboardLayout,
-                           playSound: Bool,
+    func performCorrection(originalWrong: String, originalTrailing: String = "",
+                           corrected: String, fromLayout: KeyboardLayout,
+                           toLayout: KeyboardLayout, playSound: Bool,
                            trailingKey: (code: CGKeyCode, flags: CGEventFlags)? = nil,
                            isManual: Bool = false) -> Bool {
-        // Guard against re-entrancy.
+        guard !isCorrecting, let focus = Focus.capture(),
+              layoutManager.available(toLayout) else { return false }
+        let record = LastCorrection(originalWrongText:originalWrong, originalTrailing:originalTrailing,
+                                    correctedText:corrected,fromLayout:fromLayout,toLayout:toLayout,
+                                    timestamp:Date(),isManual:isManual)
+        start(focus:focus, record:record, undo:false, playSound:playSound, trailingKey:trailingKey)
+        return true
+    }
+
+    @discardableResult
+    func revertLastCorrection() -> Bool {
+        guard !isCorrecting, let last = lastCorrection, !last.isManual,
+              let focus = lastFocus, focus.valid(), layoutManager.available(last.fromLayout) else { return false }
+        start(focus:focus, record:last, undo:true, playSound:false, trailingKey:nil)
+        return true
+    }
+
+    // One main-runloop transaction. Only the fallback uses synthesized delete
+    // events. Never repeat an AX write whose result is uncertain.
+    private func start(focus: Focus, record: LastCorrection, undo: Bool, playSound: Bool,
+                       trailingKey: (code: CGKeyCode, flags: CGEventFlags)?) {
+        invalidateUndo()
         lock.lock()
-        if _isCorrecting {
-            lock.unlock()
-            return false
-        }
         _isCorrecting = true
         lock.unlock()
-
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            guard let self else { return }
+        let old = undo ? record.correctedText : record.originalWrongText
+        let result = undo ? record.originalWrongText + record.originalTrailing : record.correctedText
+        let target = undo ? record.fromLayout : record.toLayout
+        let start = ProcessInfo.processInfo.systemUptime
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.008) {
+            var success = false
+            var method = "cancel"
             defer {
-                self.replayQueuedKeysAndFinish(target: toLayout)
-                Diag.log("correction finished")
+                let keys = self.takeQueuedKeys?(self.layoutManager.current() ?? target) ?? []
+                if focus.valid() {
+                    for item in keys {
+                        guard focus.valid(checkField:false) else { break }
+                        switch item {
+                        case .text(let str): self.postUnicode(str,tag:Self.replayEventUserData)
+                        case .key(let code,let flags): self.postKey(virtualKey:code,modifiers:flags,tag:Self.replayEventUserData)
+                        }
+                    }
+                }
+                if !success { self.onAbort?() }
+                self.lock.lock()
+                self._isCorrecting = false
+                self.lock.unlock()
+                let ms = Int((ProcessInfo.processInfo.systemUptime-start)*1000)
+                Diag.log("correction \(method) complete=\(success) ms=\(ms) queued=\(keys.count)")
             }
-
-            Diag.log("correction starting — delete \(originalWrong.count), type \(corrected.count) unicode chars")
-
-            // 1) Delete the wrong characters with backspaces.
-            for _ in 0..<originalWrong.count {
-                self.postKey(virtualKey: CGKeyCode(kVK_Delete), modifiers: [])
-                Thread.sleep(forTimeInterval: 0.005)
+            guard focus.valid() else { return }
+            let previous = self.layoutManager.current()
+            guard previous == target || self.layoutManager.switchTo(target) else {
+                if focus.valid(), !undo { self.postUnicode(record.originalTrailing) }
+                return
             }
-            Thread.sleep(forTimeInterval: 0.015)
-
-            // 2) Switch the layout.
-            let switched = self.layoutManager.switchTo(toLayout)
-            Diag.log("switchTo(\(toLayout.rawValue)) returned \(switched)")
-            Thread.sleep(forTimeInterval: 0.020)
-
-            // 3) Re-type the corrected characters as a unicode string event.
-            // Posting one unicode event per character is more reliable than
-            // synthesizing virtual key codes (which depend on layout state).
-            for ch in corrected {
-                self.postUnicode(String(ch))
-                Thread.sleep(forTimeInterval: 0.003)
+            guard focus.valid() else { return }
+            switch focus.replaceSuffix(old,with:result) {
+            case .done: method="accessibility"
+            case .abort:
+                if focus.valid() {
+                    if let previous, previous != target { self.layoutManager.switchTo(previous) }
+                    if !undo && !record.originalTrailing.isEmpty { self.postUnicode(record.originalTrailing) }
+                }
+                return
+            case .fallback:
+                method="keys"
+                for _ in old {
+                    guard focus.valid(checkField:false) else { return }
+                    self.postKey(virtualKey:CGKeyCode(kVK_Delete),modifiers:[])
+                }
+                guard focus.valid() else { return }
+                self.postUnicode(result)
             }
-
-            // 3b) Press the eaten trailing key (Return for correct-on-Enter),
-            // with its modifiers: ⇧⏎ must stay a newline, not "send".
             if let key = trailingKey {
-                Thread.sleep(forTimeInterval: 0.01)
-                self.postKey(virtualKey: key.code, modifiers: key.flags)
-            }
-
-            // 4) Remember this correction for Smart Undo — but NOT when a
-            // trailing key (Enter) was re-pressed: the caret is then past a
-            // newline (or the message is already sent), so a later revert
-            // would backspace through unrelated text.
-            if trailingKey == nil {
-                let record = LastCorrection(
-                    originalWrongText: originalWrong,
-                    originalTrailing: originalTrailing,
-                    correctedText: corrected,
-                    fromLayout: fromLayout,
-                    toLayout: toLayout,
-                    timestamp: Date(),
-                    isManual: isManual
-                )
+                guard focus.valid() else { return }
+                self.postKey(virtualKey:key.code,modifiers:key.flags)
+            } else if !undo && !record.isManual {
                 self.lock.lock()
                 self._lastCorrection = record
                 self.lock.unlock()
+                self.lastFocus = focus
             }
-
-            // 5) Stats + icon animation + optional sound. Manual ⌥
-            // conversions stay out of the counters — toggling a word back
-            // and forth must not inflate "corrected today".
-            if !isManual {
-                StatsStore.shared.recordCorrection()
+            success = true
+            if undo {
+                self.onRevert?(record.originalWrongText)
+                StatsStore.shared.recordRevert()
             }
-            DispatchQueue.main.async {
-                NotificationCenter.default.post(name: .autoSwitcherDidCorrect, object: nil)
-                if playSound {
-                    NSSound(named: NSSound.Name("Tink"))?.play()
-                }
+            else {
+                if !record.isManual { StatsStore.shared.recordCorrection() }
+                NotificationCenter.default.post(name:.autoSwitcherDidCorrect,object:nil)
+                if playSound { NSSound(named:NSSound.Name("Tink"))?.play() }
             }
-        }
-        return true
-    }
-
-    /// Revert the last correction: delete the corrected text, switch layout
-    /// back, retype exactly what the user typed (word AND its boundary —
-    /// otherwise the space after the word silently disappears).
-    /// Returns false when nothing could be reverted.
-    @discardableResult
-    func revertLastCorrection() -> Bool {
-        guard let last = lastCorrection else { return false }
-
-        // Same re-entrancy guard.
-        lock.lock()
-        if _isCorrecting {
-            lock.unlock()
-            return false
-        }
-        _isCorrecting = true
-        lock.unlock()
-
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            guard let self else { return }
-            defer {
-                self.replayQueuedKeysAndFinish(target: last.fromLayout)
-            }
-
-            for _ in 0..<last.correctedText.count {
-                self.postKey(virtualKey: CGKeyCode(kVK_Delete), modifiers: [])
-                Thread.sleep(forTimeInterval: 0.005)
-            }
-            Thread.sleep(forTimeInterval: 0.015)
-
-            _ = self.layoutManager.switchTo(last.fromLayout)
-            Thread.sleep(forTimeInterval: 0.020)
-
-            for ch in last.originalWrongText + last.originalTrailing {
-                self.postUnicode(String(ch))
-                Thread.sleep(forTimeInterval: 0.003)
-            }
-
-            self.lock.lock()
-            self._lastCorrection = nil
-            self.lock.unlock()
-
-            // The correction turned out to be unwanted — remove it from the
-            // usefulness counters.
-            StatsStore.shared.recordRevert()
-        }
-        return true
-    }
-
-    // MARK: - Type-ahead replay
-
-    /// Hand-off protocol with the monitor: under `main.sync` (the tap runs
-    /// on main, so this is atomic with respect to it) take the swallowed
-    /// keys; if there are none, clear `isCorrecting` in the same block — no
-    /// keystroke can slip between "queue empty" and "flag cleared". Keys
-    /// pressed while we replay are swallowed too and picked up by the next
-    /// round, which preserves their order.
-    private func replayQueuedKeysAndFinish(target: KeyboardLayout) {
-        let maxRounds = 20
-        for round in 1...maxRounds {
-            let isLastRound = round == maxRounds
-            var items: [ReplayItem] = []
-            DispatchQueue.main.sync {
-                items = self.takeQueuedKeys?(target) ?? []
-                if items.isEmpty || isLastRound {
-                    self.lock.lock()
-                    self._isCorrecting = false
-                    self.lock.unlock()
-                }
-            }
-            for item in items {
-                switch item {
-                case .text(let text):
-                    postUnicode(text, tag: Self.replayEventUserData)
-                case .key(let code, let flags):
-                    postKey(virtualKey: code, modifiers: flags, tag: Self.replayEventUserData)
-                }
-                Thread.sleep(forTimeInterval: 0.003)
-            }
-            if items.isEmpty || isLastRound { return }
-            if round == 1 {
-                Diag.log("replayed \(items.count) key(s) typed during the correction")
-            }
-            // Let the replayed events clear our own tap before checking again.
-            Thread.sleep(forTimeInterval: 0.010)
         }
     }
-
-    // MARK: - Low-level CGEvent helpers
 
     private func postKey(virtualKey: CGKeyCode, modifiers: CGEventFlags,
                          tag: Int64 = AutoCorrector.syntheticEventUserData) {
@@ -304,9 +214,15 @@ final class AutoCorrector {
         // sequence (setUnicode + post) inside the closure scope. We also use
         // a separate fresh array for the up-event so its pointer also stays
         // valid for the duration of its .post() call.
+        guard !string.isEmpty else { return }
+        if string.utf16.count > 16 {
+            for ch in string { if String(ch).utf16.count <= 16 { postUnicode(String(ch),tag:tag) } }
+            return
+        }
         let utf16Down = Array(string.utf16)
         if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true) {
             down.setIntegerValueField(.eventSourceUserData, value: tag)
+            down.flags = []
             utf16Down.withUnsafeBufferPointer { buf in
                 down.keyboardSetUnicodeString(stringLength: utf16Down.count, unicodeString: buf.baseAddress)
                 down.post(tap: .cghidEventTap)
@@ -315,6 +231,7 @@ final class AutoCorrector {
         let utf16Up = Array(string.utf16)
         if let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
             up.setIntegerValueField(.eventSourceUserData, value: tag)
+            up.flags = []
             utf16Up.withUnsafeBufferPointer { buf in
                 up.keyboardSetUnicodeString(stringLength: utf16Up.count, unicodeString: buf.baseAddress)
                 up.post(tap: .cghidEventTap)

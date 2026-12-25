@@ -165,11 +165,60 @@ check("1.4.0.1 > 1.4.0", UpdateChecker.isNewer("1.4.0.1", than: "1.4.0"))
 print("\n== UpdateChecker.dmgURL ==")
 let sampleRelease: [String: Any] = ["tag_name": "v9.9.9", "assets": [
     ["name": "notes.txt", "browser_download_url": "https://example.com/notes.txt"],
-    ["name": "AutoSwitcher-9.9.9.dmg", "browser_download_url": "https://github.com/x/y/releases/download/v9.9.9/AutoSwitcher-9.9.9.dmg"]
+    ["name": "AutoSwitcher-9.9.9.dmg", "browser_download_url": "https://github.com/emkaraid/AutoSwitcher/releases/download/v9.9.9/AutoSwitcher-9.9.9.dmg"]
 ]]
 check("picks the .dmg asset", UpdateChecker.dmgURL(in: sampleRelease)?.lastPathComponent == "AutoSwitcher-9.9.9.dmg")
 check("no assets → nil (falls back to page)", UpdateChecker.dmgURL(in: ["tag_name": "v1"]) == nil)
 check("non-https link rejected", UpdateChecker.dmgURL(in: ["assets": [["name": "a.dmg", "browser_download_url": "http://x/a.dmg"]]]) == nil)
+
+if CommandLine.arguments.count == 3 {
+    let candidate = URL(fileURLWithPath:CommandLine.arguments[1])
+    let previous = URL(fileURLWithPath:CommandLine.arguments[2])
+    func valid(_ version:String, _ current:String) -> Bool {
+        do {
+            try VerifiedUpdate.validate(candidate,version:version,installed:previous,currentVersion:current)
+            return true
+        } catch { return false }
+    }
+    check("signed upgrade",valid("2.0.0","1.4.3"))
+    check("reject version mismatch",!valid("2.0.1","1.4.3"))
+    check("reject same version",!valid("2.0.0","2.0.0"))
+    check("reject downgrade",!valid("2.0.0","2.1.0"))
+}
+
+print("== 2.0 regressions ==")
+for w in ["SQL","DNS","PDF","C","GPU","API","abc.pdf","GitHub"] { expectCorrect(w,.english) }
+for w in ["ГРП","ПДФ","НДС","МПа","СНТ","ФНС","ШРП","ГОСТ"] { expectCorrect(w,.russian) }
+func tap(_ keys:[(Int,CGEventFlags)]) -> Bool {
+    var state=ModifierTap()
+    var fired=false
+    for (i,key) in keys.enumerated() {
+        if state.update(key:key.0,flags:key.1,now:Double(i)*0.07,control:false) { fired=true }
+    }
+    return fired
+}
+check("option alone",tap([(kVK_Option,.maskAlternate),(kVK_Option,[])]))
+check("shift up first",!tap([(kVK_Option,.maskAlternate),(kVK_Shift,[.maskShift,.maskAlternate]),(kVK_Shift,.maskAlternate),(kVK_Option,[])]))
+check("shift down first",!tap([(kVK_Shift,.maskShift),(kVK_Option,[.maskShift,.maskAlternate]),(kVK_Shift,.maskAlternate),(kVK_Option,[])]))
+for token in ["user@host.ru","https://example.org","a/b","C:/Users/abc",String(repeating:"x",count:33)] {
+    var state=TypingPolicy.Token()
+    state.feed(token)
+    check("protected token "+token,state.blocked)
+    state.feed(" ")
+    check("reset after whitespace",!state.blocked)
+}
+check("early ghbd", TypingPolicy.candidate("ghbd",from:.english,minimum:4,context:nil)=="прив")
+check("early рудд", TypingPolicy.candidate("рудд",from:.russian,minimum:4,context:nil)=="hell")
+for w in ["str","thro","hell","www","https","good","SQL","stri"] {
+    check("avoid prefix "+w,TypingPolicy.candidate(w,from:.english,minimum:4,context:nil)==nil)
+}
+check("sensitivity",TypingPolicy.candidate("ghbd",from:.english,minimum:6,context:nil)==nil)
+check("case",SelectionConverter.changeRegister("Привет!")=="ПРИВЕТ!")
+check("bad host",UpdateChecker.dmgURL(in:["tag_name":"v9.9.9","assets":[["name":"AutoSwitcher-9.9.9.dmg","browser_download_url":"https://other.invalid/b.dmg"]]])==nil)
+WordChecker.probe()
+check("both dictionaries respond",WordChecker.healthy)
+check("manual policy",!TypingMode.manual.automatic)
+check("off policy",!TypingMode.disabled.automatic)
 
 print("\n=================================")
 print("PASSED: \(passed)   FAILED: \(failed)")

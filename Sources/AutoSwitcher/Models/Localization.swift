@@ -114,8 +114,8 @@ final class L10n: ObservableObject {
         "prefs.language":       ("Interface Language", "Язык интерфейса"),
         "lang.system":          ("System", "Как в системе"),
         "prefs.diagnostics":    ("Diagnostics", "Диагностика"),
-        "prefs.verboseLog":     ("Verbose log (records typed words)",
-                                 "Подробный журнал (записывает набранные слова)"),
+        "prefs.verboseLog":     ("Detailed diagnostics for 10 minutes",
+                                 "Подробная диагностика на 10 минут"),
         "prefs.openLog":        ("Open Log", "Открыть журнал"),
         "prefs.logFooter":      ("By default the log contains only technical events and never your text. Enable the verbose mode temporarily when investigating a problem.",
                                  "По умолчанию журнал содержит только технические события и никогда — ваш текст. Включайте подробный режим временно, для разбора проблем."),
@@ -147,7 +147,7 @@ final class L10n: ObservableObject {
         "toast.autoAdded":      ("“%@” added to Dictionary", "«%@» добавлено в словарь"),
 
         // App exceptions tab
-        "apps.title":           ("App exceptions", "Приложения-исключения"),
+        "apps.title":           ("Application profiles", "Профили приложений"),
         "apps.subtitle":        ("AutoSwitcher never corrects typing in these apps.",
                                  "В этих приложениях AutoSwitcher не исправляет набор."),
         "apps.add":             ("Add App…", "Добавить приложение…"),
@@ -159,7 +159,7 @@ final class L10n: ObservableObject {
         "ob.title":             ("AutoSwitcher needs two permissions",
                                  "AutoSwitcher нужны два разрешения"),
         "ob.subtitle":          ("macOS requires them to read and correct what you type. Everything stays on your Mac — nothing is logged or sent anywhere.",
-                                 "macOS требует их, чтобы читать и исправлять набираемый текст. Всё остаётся на вашем Mac — ничего не записывается и никуда не отправляется."),
+                                 "macOS требует их, чтобы читать и исправлять набираемый текст. Всё остаётся на вашем Mac — вводимый текст не отправляется на сервер."),
         "ob.ax.desc":           ("Lets the app delete a mistyped word and retype it in the correct layout.",
                                  "Позволяет удалить слово и заново напечатать его в правильной раскладке."),
         "ob.im.desc":           ("Lets the app see keystrokes to detect typing in the wrong layout.",
