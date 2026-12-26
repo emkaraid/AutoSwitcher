@@ -254,10 +254,100 @@ final class Harness: NSObject, NSApplicationDelegate {
                 pb.clearContents()
                 if !userClipboard.isEmpty { pb.writeObjects(userClipboard) }
             }
-            selectLayout(original)
+            if ensureFocus() { selectLayout(original) }
             writeReport()
         }
 
+        if CommandLine.arguments.contains("--regression") {
+            let wait:TimeInterval=0.36
+            func verify(_ name:String,_ expected:String) {check(name,expected,settle:wait)}
+            func seed(_ t:String){
+                guard ensureFocus() else {return}
+                DispatchQueue.main.sync {textView.string=t;textView.setSelectedRange(NSRange(location:t.utf16.count,length:0))}
+            }
+            for pace in [0.008,0.008,0.008,0.008,0.015,0.015,0.045,0.08] {
+                reset(layout:en)
+                seed("📝 АБВ ")
+                typeKeys("ghbdtn vbh ",interval:pace)
+                verify("fast next word at \(pace)","📝 АБВ привет мир ")
+            }
+            reset(layout:en)
+            typeKeys("rfr ")
+            verify("boundary correction","как ")
+            optionTap()
+            verify("undo","rfr ")
+            optionTap()
+            verify("redo","как ")
+            optionTap()
+            verify("undo again","rfr ")
+            reset(layout:en)
+            typeKeys(",sk ")
+            verify("comma key","был ")
+            post(CGKeyCode(kVK_Delete))
+            verify("delete space","был")
+            optionTap()
+            verify("Option after deleting space",",sk")
+            reset(layout:en)
+            typeKeys(";bpym ")
+            verify("zh key","жизнь ")
+            post(CGKeyCode(kVK_LeftArrow))
+            optionTap()
+            verify("cursor moved","жизнь ")
+            reset(layout:en)
+            typeKeys("ltkf")
+            seed("other")
+            typeKeys(" ")
+            verify("changed text","other ")
+            reset(layout:en)
+            typeKeys("ltkf")
+            guard ensureFocus() else { return }
+            DispatchQueue.main.sync {
+                let other = NSTextView(frame:textView.frame)
+                other.isRichText=false
+                other.isAutomaticSpellingCorrectionEnabled=false
+                window.contentView!.addSubview(other)
+                textView=other
+                window.makeFirstResponder(other)
+            }
+            seed("prefix ltkf")
+            typeKeys(" ")
+            verify("second field ending with same letters","prefix ltkf ")
+            reset(layout:en)
+            // The first digit may arrive while the smart correction is in flight.
+            for pause in [0.036, 0.039, 0.042, 0.045, 0.050] {
+                typeKeys("ghbdtn",interval:0.008)
+                Thread.sleep(forTimeInterval:pause - 0.008)
+                typeKeys("123 ",interval:0.008)
+                verify("digit during prefix correction at \(pause)","ghbdtn123 ")
+                reset(layout:en)
+            }
+            typeKeys("ghbdtn@example.org ",interval:0.095)
+            verify("email starts like word","ghbdtn@example.org ")
+            reset(layout:en)
+            typeKeys("ghjdthrf123 ",interval:0.09)
+            verify("identifier starts like word","ghjdthrf123 ")
+            reset(layout:en)
+            typeKeys("ghbdtn.pdf ",interval:0.095)
+            verify("filename starts like word","ghbdtn.pdf ")
+            reset(layout:en)
+            typeKeys("ghbdtn ",interval:0.08)
+            verify("word after smart prefix","привет ")
+            optionTap()
+            verify("undo whole word","ghbdtn ")
+            typeKeys("ghbdtn ",interval:0.09)
+            verify("same immediately after undo","ghbdtn ghbdtn ")
+            reset(layout:ru)
+            typeKeys("hello ",interval:0.09)
+            verify("reverse","hello ")
+            optionTap()
+            verify("reverse undo","руддщ ")
+            reset(layout:en)
+            typeKeys("ghbdtn? ",interval:0.01)
+            verify("question + space","привет? ")
+            optionTap()
+            verify("undo question","ghbdtn? ")
+            return
+        }
         if CommandLine.arguments.contains("--smart") {
             reset(layout:en); typeKeys("ghbd")
             check("smart before space","прив")

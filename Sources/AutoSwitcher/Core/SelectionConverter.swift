@@ -53,7 +53,7 @@ enum SelectionConverter {
         }
         let range = focus.selectedRange
         if let range, range.length == 0 { busy = false; return }
-        if let range, let field = focus.field, let original = focus.text(range), focus.canSet(kAXSelectedTextAttribute) {
+        if !focus.isWebEditor, let range, let field = focus.field, let original = focus.text(range), focus.canSet(kAXSelectedTextAttribute) {
             defer { busy = false }
             guard let (replacement,target) = convert(original), focus.valid(),
                   focus.selectedRange?.location == range.location, focus.selectedRange?.length == range.length,
@@ -70,6 +70,35 @@ enum SelectionConverter {
             } else {
                 DispatchQueue.main.asyncAfter(deadline:.now()+0.02) { whenReleased(remaining-1, body) }
             }
+        }
+        // Chromium may return success for an AX write without editing.
+        // Paste over the verified selection, without sending Cmd-C.
+        if let range, let original = focus.text(range) {
+            guard let (replacement,target) = convert(original) else { busy=false; return }
+            whenReleased {
+                let count = pb.changeCount
+                let saved = snapshot(pb)
+                guard pb.changeCount == count, focus.valid(),
+                      let selected = focus.selectedRange, selected.location == range.location,
+                      selected.length == range.length, focus.text(range) == original,
+                      pb.changeCount == count else { busy=false; return }
+                pb.clearContents()
+                guard pb.setString(replacement,forType:.string) else {
+                    restore(pb,saved); busy=false; return
+                }
+                let ours = pb.changeCount
+                postShortcut(virtualKey:CGKeyCode(kVK_ANSI_V))
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.4) {
+                    if pb.changeCount == ours { restore(pb,saved) }
+                    defer { busy=false }
+                    let edited = CFRange(location:range.location,length:replacement.utf16.count)
+                    if let target, focus.valid(), let actual = focus.text(edited),
+                       Focus.matches(actual,replacement) {
+                        layoutManager.switchTo(target)
+                    }
+                }
+            }
+            return
         }
         whenReleased {
             let count = pb.changeCount

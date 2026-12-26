@@ -180,11 +180,27 @@ if CommandLine.arguments.count == 3 {
             return true
         } catch { return false }
     }
-    check("signed upgrade",valid("2.0.1","2.0.0"))
-    check("reject version mismatch",!valid("2.0.2","2.0.0"))
-    check("reject same version",!valid("2.0.1","2.0.1"))
-    check("reject downgrade",!valid("2.0.1","2.1.0"))
+    check("signed upgrade",valid("2.0.2","2.0.1"))
+    check("reject version mismatch",!valid("2.0.3","2.0.1"))
+    check("reject same version",!valid("2.0.2","2.0.2"))
+    check("reject downgrade",!valid("2.0.2","2.1.0"))
 }
+
+print("== 2.0.2 regressions ==")
+for suffix in ["@", "_", "1", ".pdf", ".docx", ".jpg", ".dmg", ".ru"] {
+    var early = TypingPolicy.EarlyWord(original:"ghbdtn",source:.english)
+    var restored = false
+    for ch in suffix {
+        if early.add(String(ch),protectNumbers:true,protectTechnical:true) { restored = true }
+    }
+    check("technical suffix "+suffix, restored && early.original == "ghbdtn"+suffix)
+}
+var early = TypingPolicy.EarlyWord(original:"ghbd",source:.english)
+check("period alone can mean ю",!early.add(".",protectNumbers:true,protectTechnical:true))
+early.removeLast()
+check("prefix backspace",early.original == "ghbd")
+check("digits preference",!early.add("1",protectNumbers:false,protectTechnical:true))
+check("punctuation is not a technical suffix",!early.add("?",protectNumbers:true,protectTechnical:true))
 
 print("== 2.0.1 regressions ==")
 check("web trailing NBSP", Focus.matches("привет?\u{a0}", "привет? "))

@@ -11,11 +11,7 @@ extension Notification.Name {
 
 final class AutoCorrector {
 
-    // While a correction is in flight we set this flag so the KeyboardMonitor
-    // ignores its own synthesized keystrokes (we also tag them with a sentinel
-    // user data on the events themselves as a belt-and-braces measure).
-    // Written on the correction queue, read on the tap thread — always
-    // accessed under `lock`.
+    // All keyboard callbacks and correction work are serialized on main.
     private var _isCorrecting = false
     private let lock = NSLock()
 
@@ -39,9 +35,76 @@ final class AutoCorrector {
         case key(CGKeyCode, CGEventFlags)  // shortcuts, Delete, arrows… — re-pressed by key code
     }
 
+    // Posting to the HID tap is asynchronous. Keep accepting type-ahead
+    // until our last key-up comes back through the session tap. Otherwise
+    // the next physical key can overtake a replayed character.
+    private var deliveryID: Int64 = 0
+    private var awaiting: (tag: Int64, focus: Focus, layout: KeyboardLayout)?
+    private var timeout: DispatchWorkItem?
+
+    func acknowledge(_ tag: Int64) {
+        guard let batch = awaiting, batch.tag == tag else { return }
+        finishDelivery(batch.focus, layout: batch.layout)
+    }
+
+    private func finishDelivery(_ focus: Focus, layout: KeyboardLayout) {
+        timeout?.cancel()
+        timeout = nil
+        awaiting = nil
+        // The last synthetic event has reached the tap. A queued key can
+        // now supersede a tentative prefix before we render the queue.
+        if let restore = pendingIdentifier?(layout), focus.valid(),
+           layoutManager.available(restore.source) {
+            let record = LastCorrection(originalWrongText:restore.displayed, originalTrailing:"",
+                correctedText:restore.original, fromLayout:layout, toLayout:restore.source,
+                timestamp:Date(), isManual:true, restoresIdentifier:true)
+            start(focus:focus, record:record, undo:false, playSound:false, trailingKey:nil)
+            return
+        }
+        let previous = deliveryID
+        let keys = takeQueuedKeys?(layout) ?? []
+        if !keys.isEmpty, focus.valid() {
+            for item in keys {
+                guard focus.valid(checkField:false) else { break }
+                switch item {
+                case .text(let str): postUnicode(str,tag:Self.replayEventUserData)
+                case .key(let code,let flags): postKey(virtualKey:code,modifiers:flags,tag:Self.replayEventUserData)
+                }
+            }
+        }
+        waitForDelivery(since: previous, focus:focus, layout:layout)
+    }
+
+    private func waitForDelivery(since previous: Int64, focus: Focus, layout: KeyboardLayout) {
+        guard previous != deliveryID else {
+            lock.lock()
+            _isCorrecting = false
+            lock.unlock()
+            return
+        }
+        let tag = deliveryID
+        awaiting = (tag,focus,layout)
+        let work = DispatchWorkItem { [weak self] in self?.acknowledge(tag) }
+        timeout = work
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.15,execute:work)
+    }
+
+    private func tagRelease(_ event: CGEvent) {
+        deliveryID &+= 1
+        event.setIntegerValueField(.eventSourceUserData, value:Self.releaseBase &+ deliveryID)
+    }
+
+    static let releaseBase: Int64 = 0xA17D00000000
+
     /// Installed by KeyboardMonitor. Called on the main thread; returns —
     /// and clears — the keystrokes swallowed so far, rendered for `target`.
     var takeQueuedKeys: ((KeyboardLayout) -> [ReplayItem])?
+    struct PrefixRestore {
+        let displayed: String
+        let original: String
+        let source: KeyboardLayout
+    }
+    var pendingIdentifier: ((KeyboardLayout) -> PrefixRestore?)?
 
     private let layoutManager: LayoutManager
 
@@ -58,9 +121,8 @@ final class AutoCorrector {
         /// handled by converting again, and feeding manual toggles into the
         /// "add to Dictionary" flow would pollute the whitelist.
         let isManual: Bool
+        var restoresIdentifier = false
     }
-    // Same cross-thread story as isCorrecting: written on the correction
-    // queue, read on the tap thread when Backspace arrives.
     private var _lastCorrection: LastCorrection?
 
     var lastCorrection: LastCorrection? {
@@ -96,16 +158,16 @@ final class AutoCorrector {
     var onAbort: (() -> Void)?
     var onRevert: ((String) -> Void)?
     @discardableResult
-    func performCorrection(originalWrong: String, originalTrailing: String = "",
+    func performCorrection(in focus: Focus?, originalWrong: String, originalTrailing: String = "",
                            corrected: String, fromLayout: KeyboardLayout,
                            toLayout: KeyboardLayout, playSound: Bool,
                            trailingKey: (code: CGKeyCode, flags: CGEventFlags)? = nil,
-                           isManual: Bool = false) -> Bool {
-        guard !isCorrecting, let focus = Focus.capture(),
+                           isManual: Bool = false, restoresIdentifier: Bool = false) -> Bool {
+        guard !isCorrecting, let focus, focus.field != nil, focus.valid(),
               layoutManager.available(toLayout) else { return false }
         let record = LastCorrection(originalWrongText:originalWrong, originalTrailing:originalTrailing,
                                     correctedText:corrected,fromLayout:fromLayout,toLayout:toLayout,
-                                    timestamp:Date(),isManual:isManual)
+                                    timestamp:Date(),isManual:isManual,restoresIdentifier:restoresIdentifier)
         start(focus:focus, record:record, undo:false, playSound:playSound, trailingKey:trailingKey)
         return true
     }
@@ -133,23 +195,17 @@ final class AutoCorrector {
         DispatchQueue.main.asyncAfter(deadline:.now()+0.008) {
             var success = false
             var method = "cancel"
+            let initial = self.deliveryID
             defer {
-                let keys = self.takeQueuedKeys?(self.layoutManager.current() ?? target) ?? []
-                if focus.valid() {
-                    for item in keys {
-                        guard focus.valid(checkField:false) else { break }
-                        switch item {
-                        case .text(let str): self.postUnicode(str,tag:Self.replayEventUserData)
-                        case .key(let code,let flags): self.postKey(virtualKey:code,modifiers:flags,tag:Self.replayEventUserData)
-                        }
-                    }
-                }
+                let layout = success ? target : (self.layoutManager.current() ?? record.fromLayout)
                 if !success { self.onAbort?() }
-                self.lock.lock()
-                self._isCorrecting = false
-                self.lock.unlock()
+                if initial == self.deliveryID {
+                    self.finishDelivery(focus, layout:layout)
+                } else {
+                    self.waitForDelivery(since:initial, focus:focus, layout:layout)
+                }
                 let ms = Int((ProcessInfo.processInfo.systemUptime-start)*1000)
-                Diag.log("correction \(method) complete=\(success) ms=\(ms) queued=\(keys.count)")
+                Diag.log("correction \(method) complete=\(success) ms=\(ms)")
             }
             guard focus.valid() else { return }
             let previous = self.layoutManager.current()
@@ -197,6 +253,7 @@ final class AutoCorrector {
                 StatsStore.shared.recordRevert()
             }
             else {
+                if record.restoresIdentifier { StatsStore.shared.recordRevert(); return }
                 if !record.isManual { StatsStore.shared.recordCorrection() }
                 NotificationCenter.default.post(name:.autoSwitcherDidCorrect,object:nil)
                 if playSound { NSSound(named:NSSound.Name("Tink"))?.play() }
@@ -214,7 +271,7 @@ final class AutoCorrector {
         }
         if let up = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: false) {
             up.flags = modifiers
-            up.setIntegerValueField(.eventSourceUserData, value: tag)
+            tagRelease(up)
             up.post(tap: .cghidEventTap)
         }
     }
@@ -251,7 +308,7 @@ final class AutoCorrector {
         }
         let utf16Up = Array(string.utf16)
         if let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
-            up.setIntegerValueField(.eventSourceUserData, value: tag)
+            tagRelease(up)
             up.flags = []
             utf16Up.withUnsafeBufferPointer { buf in
                 up.keyboardSetUnicodeString(stringLength: utf16Up.count, unicodeString: buf.baseAddress)

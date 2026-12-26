@@ -44,6 +44,29 @@ enum TypingPolicy {
         return false
     }
 
+    /// Reconstruct only the open word, from its physical keys. A period
+    /// alone is ambiguous (the Russian letter ю), so wait for an extension.
+    struct EarlyWord {
+        var original: String
+        let source: KeyboardLayout
+
+        mutating func removeLast() {
+            if !original.isEmpty { original.removeLast() }
+        }
+
+        mutating func add(_ key: String, protectNumbers: Bool, protectTechnical: Bool) -> Bool {
+            guard key.count == 1, let c = key.first, !c.isWhitespace else { return false }
+            original += key
+            if c.isNumber && protectNumbers { return true }
+            guard source == .english else { return false }
+            if "@_=".contains(c) { return true }
+            guard protectTechnical, let dot = original.lastIndex(of:".") else { return false }
+            let ext = original[original.index(after:dot)...].lowercased()
+            return !ext.isEmpty && (TypingPolicy.technical.contains(ext) ||
+                ["csv","md","swift","py","js","ts","heic","webp","jpeg","mp3","mp4","mov","dmg","org","io","dev"].contains(ext))
+        }
+    }
+
     // Only keep structural context until whitespace. Never persist the input.
     struct Token {
         var blocked = false

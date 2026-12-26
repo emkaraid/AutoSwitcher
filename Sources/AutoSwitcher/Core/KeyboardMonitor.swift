@@ -22,6 +22,10 @@ final class KeyboardMonitor {
 
     private let bufferLock = NSLock()
     private var typingBuffer: String = ""
+    // Capture on the first character, not on the space. The focused field can
+    // change programmatically without an intervening mouse click or Tab.
+    private var wordFocus: Focus?
+    private var early: TypingPolicy.EarlyWord?
     private let bufferMaxLen = 32
 
     /// One-shot flag: log the very first keystroke the tap ever delivers so
@@ -42,6 +46,11 @@ final class KeyboardMonitor {
 
     func resetContext() {
         Focus.invalidate()
+        clearWordState()
+    }
+
+    private func clearWordState() {
+        wordFocus = nil
         modifierTap.cancel()
         clearBuffer()
         token = .init()
@@ -71,9 +80,10 @@ final class KeyboardMonitor {
                       !Whitelist.words.contains(where: { $0.lowercased().hasPrefix(word.lowercased()) })
                 else { return }
                 let target: KeyboardLayout = source == .english ? .russian : .english
-                if self.autoCorrector.performCorrection(originalWrong:word,corrected:result,fromLayout:source,toLayout:target,
+                if self.autoCorrector.performCorrection(in:self.wordFocus, originalWrong:word,corrected:result,fromLayout:source,toLayout:target,
                         playSound:UserDefaults.standard.bool(forKey: AppSettings.Keys.playSoundOnSwitch)) {
                     self.setBuffer(result)
+                    self.early = TypingPolicy.EarlyWord(original:word, source:source)
                     self.lastCompleted = nil
                     self.userTypedSinceCorrection = false
                     self.manualWordPending = true
@@ -121,7 +131,10 @@ final class KeyboardMonitor {
             self?.smartUndo.remember(word: original)
             self?.afterRevert(original: original)
         }
-        autoCorrector.onAbort = { [weak self] in self?.resetContext() }
+        autoCorrector.onAbort = { [weak self] in self?.clearWordState() }
+        autoCorrector.pendingIdentifier = { [weak self] target in
+            self?.pendingIdentifier(in:target)
+        }
         autoCorrector.takeQueuedKeys = { [weak self] target in
             self?.drainQueuedKeys(for: target) ?? []
         }
@@ -146,6 +159,7 @@ final class KeyboardMonitor {
 
         let mask: CGEventMask =
               (1 << CGEventType.keyDown.rawValue)
+            | (1 << CGEventType.keyUp.rawValue)
             | (1 << CGEventType.flagsChanged.rawValue)
             | (1 << CGEventType.leftMouseDown.rawValue)
             | (1 << CGEventType.rightMouseDown.rawValue)
@@ -220,9 +234,14 @@ final class KeyboardMonitor {
         typingBuffer.removeAll(keepingCapacity: true)
         bufferLock.unlock()
         manualWordPending = false
+        early = nil
     }
 
     private func append(_ s: String) {
+        if typingBuffer.isEmpty {
+            wordFocus = Focus.capture()
+            lastCompleted = nil
+        }
         bufferLock.lock(); defer { bufferLock.unlock() }
         typingBuffer.append(s)
         if typingBuffer.count > bufferMaxLen {
@@ -272,7 +291,8 @@ final class KeyboardMonitor {
     private func noteBackspace() {
         if !snapshotBuffer().isEmpty {
             dropLast()
-            if snapshotBuffer().isEmpty { manualWordPending = false }
+            early?.removeLast()
+            if snapshotBuffer().isEmpty { manualWordPending = false; early = nil }
             return
         }
         guard var completed = lastCompleted else { return }
@@ -315,6 +335,12 @@ final class KeyboardMonitor {
 
         // Ignore our own synthesized events.
         let userData = event.getIntegerValueField(.eventSourceUserData)
+        if type == .keyUp {
+            if userData > AutoCorrector.releaseBase {
+                autoCorrector.acknowledge(userData - AutoCorrector.releaseBase)
+            }
+            return Unmanaged.passUnretained(event)
+        }
         if userData == AutoCorrector.syntheticEventUserData {
             return Unmanaged.passUnretained(event)
         }
@@ -379,6 +405,46 @@ final class KeyboardMonitor {
 
     // MARK: - Type-ahead (keys typed during a correction)
 
+    private func extendPrefix(_ pending: inout TypingPolicy.EarlyWord, with key: String) -> Bool {
+        let defaults = UserDefaults.standard
+        return pending.add(key,
+            protectNumbers:defaults.bool(forKey:AppSettings.Keys.ignoreWordsWithDigits),
+            protectTechnical:defaults.bool(forKey:"protectTechnical"))
+    }
+
+    private func finishIdentifier(in source: KeyboardLayout) {
+        clearBuffer()
+        token.blocked = true
+        lastCompleted = nil
+        lastLanguage = source
+    }
+
+    // Inspect physical keys before replay. A digit or @ can arrive during
+    // the prefix replacement itself. Restore just the already displayed
+    // prefix, then replay the untouched queue in its original layout.
+    private func pendingIdentifier(in target: KeyboardLayout) -> AutoCorrector.PrefixRestore? {
+        guard let prefix = early, target != prefix.source, !queuedKeys.isEmpty,
+              !overflow, !token.blocked, wordFocus?.valid() == true,
+              layoutManager.available(prefix.source) else { return nil }
+        var pending = prefix
+        for key in queuedKeys {
+            guard key.flags.intersection([.maskCommand,.maskControl,.maskAlternate]).isEmpty,
+                  LayoutManager.isTextKey(key.code) else { break }
+            let shift = key.flags.contains(.maskShift), caps = key.flags.contains(.maskAlphaShift)
+            guard let raw = layoutManager.character(forKeyCode:key.code,shift:shift,capsLock:caps,in:prefix.source),
+                  let rendered = layoutManager.character(forKeyCode:key.code,shift:shift,capsLock:caps,in:target)
+            else { break }
+            if extendPrefix(&pending,with:raw) {
+                let restore = AutoCorrector.PrefixRestore(displayed:snapshotBuffer(),
+                    original:prefix.original,source:prefix.source)
+                finishIdentifier(in:prefix.source)
+                return restore
+            }
+            if isWordBoundary(rendered) { break }
+        }
+        return nil
+    }
+
     /// Called by the corrector on the main thread. Text keys are rendered
     /// straight from the target layout's key map — the system's own
     /// layout switch may still be propagating, so letting the OS translate
@@ -426,6 +492,11 @@ final class KeyboardMonitor {
             return
         }
         guard let typed = unicodeString(from: event), !typed.isEmpty else { return }
+        if let source = early?.source {
+            let original = LayoutDetector.convert(typed,
+                from:source == .english ? .russian : .english, to:source)
+            early?.original += original
+        }
         token.feed(typed)
         if isFunctionKeyText(typed) {
             clearBuffer()
@@ -485,6 +556,7 @@ final class KeyboardMonitor {
                 // Keep typing seamless: the buffer now holds the converted
                 // rendition, matching what is on screen — and the detector
                 // must respect this explicit choice at the next boundary.
+                early = nil
                 setBuffer(converted)
                 manualWordPending = true
                 lastCompleted = nil
@@ -540,7 +612,7 @@ final class KeyboardMonitor {
         let boundaryConverted = LayoutDetector.convert(boundary, from: layout, to: target)
         Diag.logSensitive("⌥ convert '\(word + boundary)' (\(layout.rawValue)) → '\(converted + boundaryConverted)' (\(target.rawValue))")
         let playSound = UserDefaults.standard.bool(forKey: AppSettings.Keys.playSoundOnSwitch)
-        guard autoCorrector.performCorrection(
+        guard autoCorrector.performCorrection(in:wordFocus,
             originalWrong: word + boundary,
             corrected: converted + boundaryConverted,
             fromLayout: layout,
@@ -682,6 +754,25 @@ final class KeyboardMonitor {
             return Unmanaged.passUnretained(event)
         }
 
+        // A tentative switch can turn @ into » or .pdf into юзва.
+        // Reconstruct from key codes, not a lossy inverse punctuation table.
+        if let typed, var pending = early, !overflow, !token.blocked,
+           LayoutManager.isTextKey(keyCode),
+           let physical = layoutManager.character(forKeyCode:keyCode,
+               shift:event.flags.contains(.maskShift), capsLock:event.flags.contains(.maskAlphaShift),
+               in:pending.source) {
+            let restore = extendPrefix(&pending,with:physical)
+            early = pending
+            if restore, let current = layoutManager.current(), current != pending.source,
+               autoCorrector.performCorrection(in:wordFocus, originalWrong:snapshotBuffer(),
+                    originalTrailing:typed, corrected:pending.original,
+                    fromLayout:current, toLayout:pending.source, playSound:false,
+                    isManual:true, restoresIdentifier:true) {
+                finishIdentifier(in:pending.source)
+                return nil
+            }
+        }
+
         // Word-boundary characters: end of word, run detection on the buffer.
         //
         // IMPORTANT: if we trigger an auto-correction we must EAT the boundary
@@ -704,7 +795,6 @@ final class KeyboardMonitor {
                 if evaluate(word: word, trailing: typed) {
                     Diag.log("correction triggered — eating boundary")
                     clearBuffer()
-                    lastCompleted = nil
                     return nil
                 }
             }
@@ -809,7 +899,7 @@ final class KeyboardMonitor {
             Diag.log("CORRECT \(layout.rawValue)→\(target.rawValue), \(word.count) chars")
             Diag.logSensitive("CORRECT '\(word)' (\(layout.rawValue)) → '\(suggested)' (\(target.rawValue))")
             let playSound = UserDefaults.standard.bool(forKey: AppSettings.Keys.playSoundOnSwitch)
-            guard autoCorrector.performCorrection(
+            guard autoCorrector.performCorrection(in:wordFocus,
                 originalWrong: word,
                 originalTrailing: trailing,
                 corrected: suggested + boundary,
@@ -818,6 +908,9 @@ final class KeyboardMonitor {
                 playSound: playSound,
                 trailingKey: trailingKey
             ) else { return false }
+            if trailingKey == nil {
+                lastCompleted = (suggested, boundary, Date())
+            }
             userTypedSinceCorrection = false
             lastLanguage = target
             return true
