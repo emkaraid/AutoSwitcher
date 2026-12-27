@@ -249,19 +249,23 @@ final class AutoCorrector {
                 }
             }
             let previous = self.layoutManager.current()
-            guard previous == target || self.layoutManager.switchTo(target) else {
-                returnBoundary()
-                return
+            var switchedLayout = false
+            let replacement = focus.replaceSuffix(old, with:result,
+                requireWordStart:!undo && !record.restoresIdentifier, explicitUndo:explicitUndo) {
+                guard focus.valid() else { return false }
+                if previous != target {
+                    guard self.layoutManager.switchTo(target) else { return false }
+                    switchedLayout = true
+                }
+                switched = clock()
+                return true
             }
-            guard focus.valid() else { return }
-            switched = clock()
-            let replacement = focus.replaceSuffix(old,with:result,explicitUndo:explicitUndo)
             edited = clock()
             switch replacement {
             case .done: method="accessibility"
             case .abort:
                 if focus.valid() {
-                    if let previous, previous != target { self.layoutManager.switchTo(previous) }
+                    if switchedLayout, let previous { self.layoutManager.switchTo(previous) }
                     returnBoundary()
                 }
                 return

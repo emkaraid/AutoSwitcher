@@ -180,10 +180,18 @@ if CommandLine.arguments.count == 3 {
             return true
         } catch { return false }
     }
-    check("signed upgrade",valid("2.0.3","2.0.2"))
-    check("reject version mismatch",!valid("2.0.4","2.0.2"))
-    check("reject same version",!valid("2.0.3","2.0.3"))
-    check("reject downgrade",!valid("2.0.3","2.1.0"))
+    check("signed upgrade",valid("2.0.4","2.0.3"))
+    check("reject version mismatch",!valid("2.0.5","2.0.3"))
+    check("reject same version",!valid("2.0.4","2.0.4"))
+    check("reject downgrade",!valid("2.0.4","2.1.0"))
+}
+
+print("== 2.0.4 word boundaries ==")
+for ch in Array("оЯZy7_@./\\+-#~='’") + [Character("\u{200D}"), Character("\u{FFFD}")] {
+    check("protect attached suffix after \(ch)", !Focus.startsWord(after:ch))
+}
+for ch in " \t\n\u{a0}\u{202F}(«“—!?" {
+    check("allow new word after \(ch)", Focus.startsWord(after:ch))
 }
 
 print("== 2.0.3 regressions ==")

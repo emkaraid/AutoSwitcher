@@ -215,6 +215,76 @@ final class Harness: NSObject, NSApplicationDelegate {
             writeReport()
         }
 
+        if CommandLine.arguments.contains("--suffix") {
+            func seed(_ value: String) {
+                guard ensureFocus() else { return }
+                DispatchQueue.main.sync {
+                    textView.string = value
+                    textView.setSelectedRange(NSRange(location:value.utf16.count, length:0))
+                }
+            }
+            let phrase = "Загрузи. "
+            for resetMidword in [false,true] {
+                reset(layout:ru)
+                seed(phrase)
+                typeKeys("ecnfyj",interval:0.065)
+                if resetMidword {
+                    post(CGKeyCode(kVK_LeftArrow))
+                    post(CGKeyCode(kVK_RightArrow))
+                }
+                typeKeys("db ",interval:0.08)
+                check(resetMidword ? "continued after caret move" : "continuous word",phrase+"установи ",settle:0.32)
+                checkLayout("Russian after full word",ru)
+                typeKeys("yf vfr ghjuhfvve",interval:0.060)
+                check("whole phrase",phrase+"установи на мак программу",settle:0.35)
+            }
+            reset(layout:ru)
+            seed("устано")
+            typeKeys("db yf vfr ",interval:0.008)
+            check("fast next word after suffix","установи на мак ",settle:0.65)
+            checkLayout("Russian after fast input",ru)
+            reset(layout:ru)
+            seed("устано")
+            typeKeys("db ")
+            check("existing Russian prefix","установи ",settle:0.36)
+            checkLayout("Russian after suffix",ru)
+            reset(layout:en)
+            seed("good")
+            typeKeys("ghbdtn ")
+            check("English text continued","goodghbdtn ",settle:0.35)
+            reset(layout:ru)
+            typeKeys("pfuhepb& ecnfyjdb yf vfr ghjuhfvve ",interval:0.040)
+            check("continuous sentence with punctuation","загрузи. установи на мак программу ",settle:0.45)
+            reset(layout:en)
+            seed("word")
+            typeKeys("ghbd",interval:0.1)
+            check("early correction refused for suffix","wordghbd",settle:0.38)
+            checkLayout("unchanged during typing",en)
+            for prefix in ["id7","project_","dev@","~/","test.","тест","mixЯ","app-"] {
+                reset(layout:en)
+                seed(prefix)
+                typeKeys("ghbdtn ",interval:0.065)
+                check("attached suffix after \(prefix)",prefix+"ghbdtn ",settle:0.25)
+                checkLayout("no temporary language left active",en)
+            }
+            reset(layout:en)
+            seed("doc ")
+            typeKeys("ghbdtn ",interval:0.09)
+            check("early correction after space","doc привет ",settle:0.4)
+            reset(layout:en)
+            seed("слово\u{a0}")
+            typeKeys("ltkf ")
+            check("normal correction after NBSP","слово\u{a0}дела ",settle:0.35)
+            reset(layout:en)
+            seed("«")
+            typeKeys("rfr ")
+            check("after opening quote","«как ",settle:0.35)
+            reset(layout:en)
+            seed("new ")
+            typeKeys("ghbdtn ")
+            check("new word after space","new привет ",settle:0.35)
+            return
+        }
         if CommandLine.arguments.contains("--limited") {
             reset(layout:en)
             typeKeys("ltkf")
