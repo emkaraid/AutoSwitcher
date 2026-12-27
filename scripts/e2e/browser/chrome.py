@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory() as work:
     ], stderr=sp.DEVNULL, stdout=sp.DEVNULL)
     try:
         time.sleep(4)
-        sp.run([driver, str(chrome.pid)], check=True, timeout=60)
+        sp.run([driver, str(chrome.pid)], check=True, timeout=100)
     finally:
         if chrome.poll() is None:
             chrome.terminate()

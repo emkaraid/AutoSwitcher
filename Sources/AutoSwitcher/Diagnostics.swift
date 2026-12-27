@@ -59,6 +59,15 @@ enum Diag {
         UserDefaults.standard.removeObject(forKey: AppSettings.Keys.verboseLogging)
     }
     static func setDetailed(_ on: Bool) { expiry = on ? Date().addingTimeInterval(600) : nil }
+    enum ContextEvent: String {
+        case activation, address, dictionary, navigation, click, shortcut, tapDisabled
+        case excluded, stopped, functionKey, refused, overflow, overflowCleared
+        case deletedBoundary, rejoined, unverifiedJoin, lostFocus, shiftCase
+    }
+    static func context(_ event: ContextEvent) {
+        log("typing context: " + event.rawValue)
+    }
+
     static func logSensitive(_ message: @autoclosure () -> String) {
         // Never persist input, including in the unified log. Detailed mode counts decisions.
         guard verboseEnabled else { return }

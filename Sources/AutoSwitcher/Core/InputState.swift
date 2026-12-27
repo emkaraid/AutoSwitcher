@@ -2,16 +2,47 @@ import Carbon
 
 /// Main run loop only. Background detection receives immutable snapshots.
 struct WordBuffer {
+    static let limit = 32
     private(set) var text = ""
-    private(set) var overflow = false
+    // Count characters rather than retaining long inputs. Backspace must
+    // be able to empty an overflowed buffer without a delimiter.
+    private(set) var discarded = 0
+    var overflow: Bool { discarded > 0 }
     mutating func clear() { self = WordBuffer() }
     mutating func append(_ value:String) {
-        guard !overflow else { return }
+        if overflow { discarded += value.count; return }
         text.append(value)
-        if text.count > 32 { text = ""; overflow = true }
+        if text.count > Self.limit { discarded = text.count; text = "" }
     }
-    mutating func dropLast() { if !text.isEmpty { text.removeLast() } }
+    mutating func dropLast() {
+        if overflow { discarded -= 1 }
+        else if !text.isEmpty { text.removeLast() }
+    }
     mutating func set(_ value:String) { clear(); append(value) }
+}
+
+/// Holds at most one typed prefix from this edit session. Never keep
+/// contents read from other fields or long inputs here.
+struct PreviousWord {
+    private(set) var word: String
+    private(set) var gap: Int
+
+    init?(_ word: String, boundary: String) {
+        guard !word.isEmpty, word.count <= WordBuffer.limit,
+              word.allSatisfy(\.isLetter), !boundary.isEmpty,
+              boundary.allSatisfy(\.isWhitespace) else { return nil }
+        self.word = word
+        gap = boundary.count
+    }
+
+    mutating func backspace() {
+        if gap > 0 { gap -= 1 }
+        else if !word.isEmpty { word.removeLast() }
+    }
+
+    func matches(_ candidate: String, suffix: String) -> Bool {
+        gap == 0 && !word.isEmpty && candidate == word + suffix
+    }
 }
 
 struct PendingKeys {

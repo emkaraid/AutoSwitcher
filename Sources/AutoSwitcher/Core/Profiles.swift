@@ -15,7 +15,7 @@ final class Profiles: ObservableObject {
     private(set) var active = ""
     var browser = false
     var editingDictionary = false {
-        didSet { if editingDictionary != oldValue { onReset?() } }
+        didSet { if editingDictionary != oldValue { onReset?(.dictionary) } }
     }
     var ignoreDictionary: Bool {
         editingDictionary && NSApp.isActive && NSApp.keyWindow != nil
@@ -23,7 +23,7 @@ final class Profiles: ObservableObject {
     private var beforeAddress: KeyboardLayout?
     private var pending: DispatchWorkItem?
     private var layoutManager: LayoutManager?
-    var onReset: (() -> Void)?
+    var onReset: ((Diag.ContextEvent) -> Void)?
     private var enabled: Bool {
         defaults.bool(forKey: AppSettings.Keys.engineEnabled) && !PauseManager.shared.isPaused
             && !AppIgnoreList.isFrontmostAppIgnored() && mode != .disabled && !IsSecureEventInputEnabled()
@@ -39,7 +39,7 @@ final class Profiles: ObservableObject {
     func activate() {
         pending?.cancel()
         beforeAddress = nil
-        onReset?()
+        onReset?(.activation)
         active = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
         browser = ["com.apple.Safari","com.google.Chrome","com.microsoft.edgemac","org.mozilla.firefox","com.brave.Browser"].contains(active)
         let expected = active
@@ -83,11 +83,11 @@ final class Profiles: ObservableObject {
             ["address and search","address bar","адресная строка","поиска и ввода","введите адрес","smart search","web address","urlbar","omnibox","location-bar","адрес и поиск"].contains(where: info.contains)
         if address, beforeAddress == nil, let old = manager.current() {
             beforeAddress = old
-            onReset?()
+            onReset?(.address)
             if old != .english && !manager.switchTo(.english) { beforeAddress = nil }
         } else if !address, let old = beforeAddress {
             beforeAddress = nil
-            onReset?()
+            onReset?(.address)
             if manager.current() == .english && old != .english { _ = manager.switchTo(old) }
         }
     }

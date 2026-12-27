@@ -50,7 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
         // Warm the frontmost-app / ignore-list cache before the tap starts.
         AppIgnoreList.startObserving()
-        Profiles.shared.onReset = { [weak self] in self?.keyboardMonitor.resetContext() }
+        Profiles.shared.onReset = { [weak self] reason in self?.keyboardMonitor.resetContext(reason) }
         Profiles.shared.start(layoutManager)
         EngineHealth.shared.monitor = keyboardMonitor
         EngineHealth.shared.manager = layoutManager

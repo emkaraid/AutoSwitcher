@@ -159,6 +159,19 @@ final class LayoutManager {
         return translate(keyCode, shift: shift, capsLock: capsLock, source: source)
     }
 
+    /// The tap can see a lowercase glyph before Shift has propagated to its
+    /// Unicode payload. Only adjust tracking when this exact key produces
+    /// the uppercase form in the active layout. Never rewrite the event.
+    func trackedLetter(_ raw: String, key: CGKeyCode, flags: CGEventFlags) -> String {
+        guard flags.contains(.maskShift), !flags.contains(.maskAlphaShift),
+              raw.count == 1, raw.first?.isLowercase == true, Self.isTextKey(key),
+              let layout = current(),
+              let shifted = character(forKeyCode:key,shift:true,capsLock:false,in:layout),
+              shifted.count == 1, shifted != raw, shifted == raw.uppercased()
+        else { return raw }
+        return shifted
+    }
+
     /// Rebuild LayoutDetector's EN↔RU character table from the layouts the
     /// user actually has enabled. Apple "Russian", "Russian – PC" and
     /// "Phonetic" disagree on punctuation and on where ё lives (and ABC vs

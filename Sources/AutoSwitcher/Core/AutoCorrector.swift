@@ -122,6 +122,7 @@ final class AutoCorrector {
         /// "add to Dictionary" flow would pollute the whitelist.
         let isManual: Bool
         var restoresIdentifier = false
+        var anchor: Focus.Anchor?
     }
     private var _lastCorrection: LastCorrection?
 
@@ -205,6 +206,9 @@ final class AutoCorrector {
     // events. Never repeat an AX write whose result is uncertain.
     private func start(focus: Focus, record: LastCorrection, undo: Bool, playSound: Bool,
                        trailingKey: (code: CGKeyCode, flags: CGEventFlags)?, explicitUndo:Bool = false) {
+        // A live marker and a marker queued during delivery both refer to
+        // the most recent early correction. Take its anchor before invalidation.
+        let expected = record.restoresIdentifier ? lastCorrection?.anchor : record.anchor
         invalidateUndo()
         lock.lock()
         _isCorrecting = true
@@ -248,11 +252,17 @@ final class AutoCorrector {
                     self.postUnicode(record.originalTrailing)
                 }
             }
+            guard !(undo || record.restoresIdentifier) || expected != nil else {
+                returnBoundary()
+                return
+            }
             let previous = self.layoutManager.current()
             var switchedLayout = false
-            let replacement = focus.replaceSuffix(old, with:result,
-                requireWordStart:!undo && !record.restoresIdentifier, explicitUndo:explicitUndo) {
+            var verified = record
+            let replacement = focus.replaceSuffix(old, with:result, expected:expected,
+                                                   explicitUndo:explicitUndo) { anchor in
                 guard focus.valid() else { return false }
+                verified.anchor = anchor
                 if previous != target {
                     guard self.layoutManager.switchTo(target) else { return false }
                     switchedLayout = true
@@ -289,7 +299,7 @@ final class AutoCorrector {
                 self.postKey(virtualKey:key.code,modifiers:key.flags)
             } else if !undo && !record.isManual {
                 self.lock.lock()
-                self._lastCorrection = record
+                self._lastCorrection = verified
                 self.lock.unlock()
                 self.lastFocus = focus
             }

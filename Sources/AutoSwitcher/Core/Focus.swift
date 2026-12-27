@@ -104,47 +104,102 @@ struct Focus {
         return previous == "\n" || previous == "\r"
     }
 
-    // A click, caret movement, focus change or paste can leave the buffer
-    // holding only the end of a word. Read one extra UTF-16 unit with the
-    // candidate. A matching suffix alone does not establish a word boundary.
+    // These rules apply to edits of an entire word, never to an explicit selection.
     static func startsWord(after previous: Character) -> Bool {
         previous.isWhitespace || "([{«‹“„‘\"!?…—–".contains(previous)
     }
 
-    enum Replacement { case done, verifiedKeys, abort }
-    func replaceSuffix(_ old: String, with new: String, requireWordStart: Bool,
-                       explicitUndo: Bool = false, prepare: () -> Bool) -> Replacement {
-        guard !old.isEmpty, valid(), let field, let caret = selectedRange else { return .abort }
-        guard caret.length == 0, caret.location >= old.utf16.count else { return .abort }
-        let range = CFRange(location: caret.location-old.utf16.count, length: old.utf16.count)
-        let checkLeft = requireWordStart && range.location > 0
-        let context = checkLeft ? CFRange(location:range.location-1, length:range.length+1) : range
-        guard let fragment = text(context), fragment.utf16.count == context.length else { return .abort }
-        let actual: String
-        if checkLeft {
-            guard let previous = fragment.first, previous.utf16.count == 1,
-                  Self.startsWord(after:previous) else {
-                Diag.log("correction skipped: not at word start")
-                return .abort
-            }
-            actual = String(fragment.dropFirst())
-        } else {
-            actual = fragment
+    static func endsWord(before next: Character) -> Bool {
+        next.isWhitespace || ")]}»›”’\"!?…—–".contains(next)
+    }
+
+    /// The word can grow after an early correction. Its start and the text
+    /// on either side must stay the same. Keep only process-local hashes.
+    struct Anchor: Equatable {
+        let start: Int
+        private let left: Int
+        private let right: Int
+
+        init(start: Int, left: String, right: String) {
+            self.start = start
+            self.left = left.replacingOccurrences(of:"\u{a0}", with:" ").hashValue
+            self.right = right.replacingOccurrences(of:"\u{a0}", with:" ").hashValue
         }
-        guard Self.matches(actual,old) || (explicitUndo && Self.wordCapitalization(actual,old) && wordAtParagraphStart(range)) else {
-            Diag.log("correction skipped: suffix mismatch, same length=\(actual.utf16.count == old.utf16.count)")
+    }
+
+    private var characterCount: Int? {
+        guard let field, let n = Self.attribute(field,kAXNumberOfCharactersAttribute) as? NSNumber,
+              n.intValue >= 0 else { return nil }
+        return n.intValue
+    }
+
+    /// Rejoin only after crossing a deletion boundary in this same field.
+    /// No whole-field value, arbitrary identifier, or truncated word is used.
+    func rejoinedWord(endingIn suffix: String) -> String? {
+        guard !suffix.isEmpty, valid(), let caret = selectedRange, caret.length == 0,
+              caret.location > suffix.utf16.count else { return nil }
+        let count = min(WordBuffer.limit + 1, caret.location)
+        let range = CFRange(location:caret.location-count,length:count)
+        guard let before = text(range), before.utf16.count == count,
+              let joined = Self.joined(before:before, atStart:range.location == 0, suffix:suffix),
+              valid(), let current = selectedRange, current.location == caret.location,
+              current.length == 0 else { return nil }
+        return joined
+    }
+
+    static func joined(before: String, atStart: Bool, suffix: String) -> String? {
+        let part = before.reversed().prefix { !startsWord(after:$0) }
+        guard !suffix.isEmpty, part.count > suffix.count, part.count <= WordBuffer.limit,
+              part.count < before.count || atStart else { return nil }
+        let whole = String(part.reversed())
+        guard whole.hasSuffix(suffix), whole.allSatisfy(\.isLetter) else { return nil }
+        return whole
+    }
+
+    enum Replacement { case done, verifiedKeys, abort }
+    func replaceSuffix(_ old: String, with new: String, expected: Anchor?,
+                       explicitUndo: Bool = false, prepare: (Anchor) -> Bool) -> Replacement {
+        guard !old.isEmpty, valid(), let field, let caret = selectedRange,
+              caret.length == 0, caret.location >= old.utf16.count,
+              let count = characterCount, count >= caret.location else { return .abort }
+        let range = CFRange(location:caret.location-old.utf16.count, length:old.utf16.count)
+        // AX offsets are UTF-16. Never treat a failed read as end-of-field.
+        // One small read covers the candidate and up to eight units per side.
+        let leftLength = min(8,range.location)
+        let rightLength = min(8,count-caret.location)
+        let context = CFRange(location:range.location-leftLength,
+                              length:leftLength+range.length+rightLength)
+        guard let fragment = text(context), fragment.utf16.count == context.length else { return .abort }
+        let units = fragment.utf16
+        let left = String(decoding:units.prefix(leftLength),as:UTF16.self)
+        let right = String(decoding:units.suffix(rightLength),as:UTF16.self)
+        if let previous = left.last, !Self.startsWord(after:previous) {
+            Diag.log("correction skipped: not at word start")
             return .abort
         }
-        // Switch only after validating the fragment. Recheck the same context
-        // after the switch, including the separator, but never select it.
-        guard prepare(), valid() else { return .abort }
+        if let next = right.first, !Self.endsWord(before:next) {
+            Diag.log("correction skipped: not at word end")
+            return .abort
+        }
+        let anchor = Anchor(start:range.location,left:left,right:right)
+        if let expected, anchor != expected {
+            Diag.log("correction skipped: position or context changed")
+            return .abort
+        }
+        let actual = String(decoding:units.dropFirst(leftLength).prefix(range.length),as:UTF16.self)
+        guard Self.matches(actual,old) || (explicitUndo && Self.wordCapitalization(actual,old) && wordAtParagraphStart(range)) else {
+            Diag.log("correction skipped: suffix mismatch")
+            return .abort
+        }
+        func unchanged() -> Bool { characterCount == count && text(context) == fragment }
+        guard prepare(anchor), valid() else { return .abort }
         let useKeys = isWebEditor || !canSet(kAXSelectedTextRangeAttribute) || !canSet(kAXSelectedTextAttribute)
         guard valid(), let current = selectedRange, current.location == caret.location,
-              current.length == 0, text(context) == fragment else { return .abort }
+              current.length == 0, unchanged() else { return .abort }
         if useKeys { return .verifiedKeys }
         guard select(range) else { return .abort }
         guard valid(), selectedRange?.location == range.location, selectedRange?.length == range.length,
-              text(context) == fragment else {
+              unchanged() else {
             if valid() { _ = select(caret) }
             return .abort
         }

@@ -68,6 +68,15 @@ check("⇧V in RU → М", lm.character(forKeyCode: CGKeyCode(kVK_ANSI_V), shift
 check("Caps V in RU → М", lm.character(forKeyCode: CGKeyCode(kVK_ANSI_V), shift: false, capsLock: true, in: .russian) == "М")
 check("key ; in RU → ж", lm.character(forKeyCode: CGKeyCode(kVK_ANSI_Semicolon), shift: false, capsLock: false, in: .russian) == "ж")
 check("key V in EN → v", lm.character(forKeyCode: CGKeyCode(kVK_ANSI_V), shift: false, capsLock: false, in: .english) == "v")
+let shiftKeyD = CGKeyCode(kVK_ANSI_D)
+let observedD = lm.current() == .english ? "d" : "в"
+check("Shift consistent with physical D", lm.trackedLetter(observedD,key:shiftKeyD,flags:.maskShift) == observedD.uppercased())
+check("uppercase already received", lm.trackedLetter("D",key:shiftKeyD,flags:.maskShift) == "D")
+check("lowercase without Shift", lm.trackedLetter(observedD,key:shiftKeyD,flags:[]) == observedD)
+check("Shift with Caps Lock", lm.trackedLetter(observedD,key:shiftKeyD,flags:[.maskShift,.maskAlphaShift]) == observedD)
+check("different physical key", lm.trackedLetter("z",key:shiftKeyD,flags:.maskShift) == "z")
+check("Shift punctuation", lm.trackedLetter("?",key:shiftKeyD,flags:.maskShift) == "?")
+check("multi-character input", lm.trackedLetter("dz",key:shiftKeyD,flags:.maskShift) == "dz")
 check("isTextKey(V)", LayoutManager.isTextKey(CGKeyCode(kVK_ANSI_V)))
 check("isTextKey(Space)", LayoutManager.isTextKey(CGKeyCode(kVK_Space)))
 check("!isTextKey(Delete)", !LayoutManager.isTextKey(CGKeyCode(kVK_Delete)))
@@ -180,11 +189,54 @@ if CommandLine.arguments.count == 3 {
             return true
         } catch { return false }
     }
-    check("signed upgrade",valid("2.0.4","2.0.3"))
-    check("reject version mismatch",!valid("2.0.5","2.0.3"))
-    check("reject same version",!valid("2.0.4","2.0.4"))
-    check("reject downgrade",!valid("2.0.4","2.1.0"))
+    check("signed upgrade",valid("2.0.5","2.0.4"))
+    check("reject version mismatch",!valid("2.0.6","2.0.4"))
+    check("reject same version",!valid("2.0.5","2.0.5"))
+    check("reject downgrade",!valid("2.0.5","2.1.0"))
 }
+
+print("== 2.0.5 editing and context ==")
+for ch in "дT5@.-/\\=+_#" {
+    check("keep existing right continuation \(ch)", !Focus.endsWord(before:ch))
+}
+for ch in " \t\u{a0}\r!»)" {
+    check("safe right delimiter \(ch)",Focus.endsWord(before:ch))
+}
+let anchor = Focus.Anchor(start:4,left:"doc ",right:"\n")
+check("anchor accepts NBSP",anchor == Focus.Anchor(start:4,left:"doc\u{a0}",right:"\n"))
+check("relocated word",anchor != Focus.Anchor(start:7,left:"doc ",right:"\n"))
+check("changed left",anchor != Focus.Anchor(start:4,left:"log ",right:"\n"))
+check("changed right",anchor != Focus.Anchor(start:4,left:"doc ",right:" "))
+check("same suffix",Focus.joined(before:"рассказ установи",atStart:false,suffix:"ви") == "установи")
+check("join at start",Focus.joined(before:"ghbdtn",atStart:true,suffix:"hbdtn") == "ghbdtn")
+check("truncated",Focus.joined(before:"ghbdtn",atStart:false,suffix:"hbdtn") == nil)
+check("wrong suffix",Focus.joined(before:"ghbdtn",atStart:true,suffix:"zzz") == nil)
+check("following NBSP",Focus.joined(before:"abc\u{a0}ltkf",atStart:false,suffix:"tkf") == "ltkf")
+for fragment in ["a@b", "d/b", "t_b", "7b", "a.b", String(repeating:"z",count:32)+"b"] {
+    check("reject technical fragment",Focus.joined(before:fragment,atStart:true,suffix:"b") == nil)
+}
+var previous = PreviousWord("устано",boundary:"  ")!
+previous.backspace()
+check("one space left",!previous.matches("установи",suffix:"ви"))
+previous.backspace()
+check("removed both spaces",previous.matches("установи",suffix:"ви"))
+check("ignore external prefix",!previous.matches("восстанови",suffix:"ви"))
+previous.backspace()
+check("after deleting one more letter",previous.matches("установи",suffix:"ови"))
+check("no address",PreviousWord("test@example",boundary:" ") == nil)
+check("no punctuation",PreviousWord("a",boundary:"? ") == nil)
+for n in [33,40,130] {
+    var long = WordBuffer()
+    for _ in 0..<n { long.append("x") }
+    check("discarded long word \(n)",long.discarded == n && long.text.isEmpty)
+    for _ in 1..<n { long.dropLast() }
+    check("still one character remaining \(n)",long.overflow && long.discarded == 1)
+    long.dropLast()
+    long.append("ltkf")
+    check("new word after full deletion \(n)",!long.overflow && long.text == "ltkf")
+}
+expectCorrect("установи",.russian)
+expectWrong("ltkf",.english,"дела")
 
 print("== 2.0.4 word boundaries ==")
 for ch in Array("оЯZy7_@./\\+-#~='’") + [Character("\u{200D}"), Character("\u{FFFD}")] {

@@ -215,6 +215,100 @@ final class Harness: NSObject, NSApplicationDelegate {
             writeReport()
         }
 
+        if CommandLine.arguments.contains("--editing") {
+            func seed(_ value: String, _ caret: Int? = nil) {
+                guard ensureFocus() else { return }
+                DispatchQueue.main.sync {
+                    textView.string = value
+                    textView.setSelectedRange(NSRange(location:caret ?? value.utf16.count, length:0))
+                }
+            }
+            func back(_ count: Int) {
+                for _ in 0..<count {
+                    post(CGKeyCode(kVK_Delete))
+                    Thread.sleep(forTimeInterval:0.027)
+                }
+            }
+            func verify(_ name: String,_ expected: String,_ layout: String) {
+                check(name,expected,settle:0.32)
+                checkLayout(name + " layout",layout)
+            }
+            for (head,gap,rest,expected) in [("g"," k","hbdtn ","привет "),("l","  kb","tkf ","дела "),
+                                              ("gh"," k","bdtn ","привет ")] {
+                reset(layout:en)
+                typeKeys(head+gap,interval:0.055)
+                back(gap.count)
+                // gh is itself recognized as the Russian abbreviation пр at Space.
+                check("after backspacing second word",head == "gh" ? "пр" : head,settle:0.15)
+                typeKeys(rest,interval:0.063)
+                verify("resumed word "+head,expected,ru)
+            }
+            reset(layout:ru)
+            typeKeys("ecnfyj d",interval:0.068)
+            back(2)
+            typeKeys("db yf vfr ",interval:0.045)
+            verify("keep Russian after rejoining","установи на мак ",ru)
+
+            reset(layout:en)
+            typeKeys("g k")
+            back(2)
+            seed("foo")
+            typeKeys("hbdtn ")
+            verify("do not adopt editor changes","foohbdtn ",en)
+            for n in [32,33,40] {
+                reset(layout:en)
+                typeKeys(String(repeating:"q",count:n),interval:0.011)
+                back(n)
+                check("clear \(n) characters","",settle:0.14)
+                typeKeys("ltkf ")
+                verify("next word after \(n)","дела ",ru)
+            }
+            for tail in ["tn","123","@mail.test","_demo",".pdf","/doc"] {
+                reset(layout:en)
+                seed(tail,0)
+                typeKeys("ghbd",interval:0.082)
+                verify("insertion before "+tail,"ghbd"+tail,en)
+            }
+            reset(layout:en)
+            seed("name",0)
+            typeKeys("ltkf ")
+            verify("boundary correction before letters","ltkf name",en)
+            reset(layout:en)
+            seed(" мир",0)
+            typeKeys("ghbdtn",interval:0.07)
+            verify("safe right boundary","привет мир",ru)
+
+            for (label,changed,caret) in [("attached","суперпривет ",12),("moved","other привет ",13),
+                                           ("left","xyz привет ",11),("right","doc привет  note",11)] {
+                reset(layout:en)
+                seed("doc ")
+                typeKeys("ghbdtn ",interval:0.063)
+                check("before change "+label,"doc привет ",settle:0.36)
+                seed(changed,caret)
+                optionTap()
+                verify("undo refuses "+label,changed,ru)
+            }
+            for changed in ["тестпров","xyz пров","longer пров"] {
+                reset(layout:en)
+                seed("doc ")
+                typeKeys("ghjd",interval:0.080)
+                check("before identifier restore","doc пров",settle:0.32)
+                seed(changed)
+                typeKeys("1")
+                verify("identifier restore refuses changed context",changed+"1",ru)
+            }
+            reset(layout:en)
+            seed("doc ")
+            typeKeys("ghjdthrf123 ",interval:0.073)
+            verify("normal identifier restore","doc ghjdthrf123 ",en)
+            reset(layout:en)
+            seed("doc  end",4)
+            typeKeys("ltkf ")
+            verify("normal edit in middle","doc дела  end",ru)
+            optionTap()
+            verify("undo in middle","doc ltkf  end",en)
+            return
+        }
         if CommandLine.arguments.contains("--suffix") {
             func seed(_ value: String) {
                 guard ensureFocus() else { return }
@@ -298,6 +392,18 @@ final class Harness: NSObject, NSApplicationDelegate {
             DispatchQueue.main.sync { textView.string="Keep TEST"; textView.setSelectedRange(NSRange(location:9,length:0)) }
             optionTap()
             check("no blind Option","Keep TEST",settle:0.4)
+            return
+        }
+        if CommandLine.arguments.contains("--shift") {
+            for pace in [0.065, 0.020, 0.10] {
+                for (keys,expected) in [("D vjcrdt ","В москве "),("Z [jxe ","Я хочу "),
+                                        ("C DNS ","C DNS "),("Z drive ","Z drive ")] {
+                    reset(layout:en)
+                    typeKeys(keys,interval:pace)
+                    check("Shift \(keys) at \(pace)",expected,settle:0.35)
+                    checkLayout("layout after Shift",expected == keys ? en : ru)
+                }
+            }
             return
         }
         if CommandLine.arguments.contains("--audit") {

@@ -73,7 +73,7 @@ enum TypingPolicy {
     struct Token {
         private var blockedFrom: Int?
         private(set) var length = 0
-        var blocked: Bool { blockedFrom != nil || length > 32 }
+        var blocked: Bool { blockedFrom != nil || length > WordBuffer.limit }
 
         mutating func feed(_ text: String) {
             for c in text {
