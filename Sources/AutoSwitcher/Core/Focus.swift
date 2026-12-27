@@ -42,7 +42,7 @@ struct Focus {
         guard let field, let raw = Self.attribute(field,kAXSelectedTextRangeAttribute),
               CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
         var range = CFRange()
-        guard AXValueGetValue(raw as! AXValue,.cfRange,&range), range.location >= 0 else { return nil }
+        guard AXValueGetValue(raw as! AXValue,.cfRange,&range), range.location >= 0, range.length >= 0 else { return nil }
         return range
     }
     func text(_ range: CFRange) -> String? {
@@ -84,27 +84,44 @@ struct Focus {
         func normalized(_ s: String) -> String {
             s.replacingOccurrences(of:"\u{00a0}",with:" ")
         }
-        return normalized(actual).caseInsensitiveCompare(normalized(expected)) == .orderedSame
+        return normalized(actual) == normalized(expected)
     }
 
-    enum Replacement { case done, fallback, webKeys, abort }
-    func replaceSuffix(_ old: String, with new: String) -> Replacement {
-        guard let field, let caret = selectedRange else { return .fallback }
+    // Word capitalizes the first letter of a paragraph after Space. Only
+    // allow that single change during an explicit undo at paragraph start.
+    static func wordCapitalization(_ actual:String, _ expected:String) -> Bool {
+        guard let first = expected.first, first.isLowercase,
+              expected.dropFirst().contains(where: \.isLetter),
+              expected.last?.isWhitespace == true else { return false }
+        let capitalized = first.uppercased() + expected.dropFirst()
+        return capitalized.utf16.count == expected.utf16.count && matches(actual,capitalized)
+    }
+
+    private func wordAtParagraphStart(_ range:CFRange) -> Bool {
+        guard NSRunningApplication(processIdentifier:pid)?.bundleIdentifier == "com.microsoft.Word" else { return false }
+        if range.location == 0 { return true }
+        guard let previous = text(CFRange(location:range.location-1,length:1)) else { return false }
+        return previous == "\n" || previous == "\r"
+    }
+
+    enum Replacement { case done, verifiedKeys, abort }
+    func replaceSuffix(_ old: String, with new: String, explicitUndo:Bool = false) -> Replacement {
+        guard !old.isEmpty, valid(), let field, let caret = selectedRange else { return .abort }
         guard caret.length == 0, caret.location >= old.utf16.count else { return .abort }
         let range = CFRange(location: caret.location-old.utf16.count, length: old.utf16.count)
-        guard let actual = text(range) else { return .fallback }
-        guard Self.matches(actual,old) else {
+        guard let actual = text(range) else { return .abort }
+        guard Self.matches(actual,old) || (explicitUndo && Self.wordCapitalization(actual,old) && wordAtParagraphStart(range)) else {
             Diag.log("correction skipped: suffix mismatch, same length=\(actual.utf16.count == old.utf16.count)")
             return .abort
         }
-        if isWebEditor {
+        if isWebEditor || !canSet(kAXSelectedTextRangeAttribute) || !canSet(kAXSelectedTextAttribute) {
             guard valid(), let current = selectedRange,
                   current.location == caret.location, current.length == 0,
                   text(range) == actual else { return .abort }
-            return .webKeys
+            return .verifiedKeys
         }
-        guard canSet(kAXSelectedTextRangeAttribute), canSet(kAXSelectedTextAttribute) else { return .fallback }
-        guard valid(), select(range) else { return .abort }
+        guard valid(), let current = selectedRange, current.location == caret.location,
+              current.length == 0, text(range) == actual, select(range) else { return .abort }
         guard valid(), selectedRange?.location == range.location, selectedRange?.length == range.length,
               text(range) == actual else {
             if valid() { _ = select(caret) }

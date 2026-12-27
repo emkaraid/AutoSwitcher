@@ -1,0 +1,5 @@
+<!doctype html><meta charset="utf-8"><title>AutoSwitcher QA Local</title>
+<style>body{font:18px system-ui;padding:20px}div{border:2px solid #999;padding:18px}</style>
+AutoSwitcher · Проверка ввода в отдельном окне
+<div id="t" role="textbox" aria-multiline="true" contenteditable spellcheck="false" autofocus>sample ghbdtn</div>
+<script>let t=document.querySelector('#t'); t.focus();getSelection().selectAllChildren(t);getSelection().collapseToEnd()</script>

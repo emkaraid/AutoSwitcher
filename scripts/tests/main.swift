@@ -180,11 +180,92 @@ if CommandLine.arguments.count == 3 {
             return true
         } catch { return false }
     }
-    check("signed upgrade",valid("2.0.2","2.0.1"))
-    check("reject version mismatch",!valid("2.0.3","2.0.1"))
-    check("reject same version",!valid("2.0.2","2.0.2"))
-    check("reject downgrade",!valid("2.0.2","2.1.0"))
+    check("signed upgrade",valid("2.0.3","2.0.2"))
+    check("reject version mismatch",!valid("2.0.4","2.0.2"))
+    check("reject same version",!valid("2.0.3","2.0.3"))
+    check("reject downgrade",!valid("2.0.3","2.1.0"))
 }
+
+print("== 2.0.3 regressions ==")
+check("Word initial case",Focus.wordCapitalization("Привет ","привет "))
+check("reject Word uppercase",!Focus.wordCapitalization("ПРИВЕТ ","привет "))
+check("reject Word different suffix",!Focus.wordCapitalization("Пример ","привет "))
+check("reject change without boundary",!Focus.wordCapitalization("Привет","привет"))
+check("case changed means different suffix",!Focus.matches("HELLO", "hello"))
+for suffix in ["+","/","#","~",".pptx",".xls",".7z",".heic",".pages","Report"] {
+    var value = TypingPolicy.EarlyWord(original:"ghbdtn",source:.english)
+    var kept = false
+    for ch in suffix {
+        if value.add(String(ch),protectNumbers:true,protectTechnical:true) { kept = true }
+    }
+    check("restore "+suffix, kept && value.original == "ghbdtn"+suffix)
+}
+var chain = TypingPolicy.Token()
+chain.feed("a@b")
+chain.backspace()
+check("partial email still protected",chain.blocked)
+chain.backspace()
+check("address marker erased",!chain.blocked && chain.length == 1)
+chain.backspace()
+check("empty token",!chain.blocked && chain.length == 0)
+chain.feed(String(repeating:"x",count:33))
+chain.backspace()
+check("overflow after Backspace",!chain.blocked)
+let memory = SmartUndoManager()
+memory.remember(word:"GhjDthrf")
+check("full undo memory",memory.isRecentlyReverted("ghjdthrf"))
+check("match undo prefix",memory.matchesRecentPrefix("ghjd"))
+check("not other words",!memory.isRecentlyReverted("ghjd") && !memory.matchesRecentPrefix("ghjx"))
+check("Я хочу",TypingPolicy.Initial("Z")?.correction("[jxe") == "Я хочу")
+check("В москве",TypingPolicy.Initial("D")?.correction("vjcrdt") == "В москве")
+check("keep English",TypingPolicy.Initial("D")?.correction("drive") == nil)
+check("keep initials",TypingPolicy.Initial("C")?.correction("DNS") == nil)
+check("keep I", TypingPolicy.Initial("I") == nil)
+var buffer = WordBuffer()
+buffer.append(String(repeating:"a",count:33))
+check("overflow",buffer.overflow && buffer.text.isEmpty)
+buffer.clear()
+buffer.set("ghbd")
+buffer.dropLast()
+check("backspace",!buffer.overflow && buffer.text == "ghb")
+var queue = PendingKeys()
+for _ in 0..<64 { _ = queue.enqueue(CGKeyCode(kVK_ANSI_V),[]) }
+check("queue cap",!queue.enqueue(CGKeyCode(kVK_ANSI_X),[]))
+let drained=queue.drain(for:.russian,using:lm)
+check("drain",drained.count == 64 && queue.items.isEmpty)
+check("summary",UpdateChecker.summary("## Changes\n- new\nSHA-256 test") == "- new")
+do {
+    let fm = FileManager.default
+    let tmp=fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at:tmp,withIntermediateDirectories:true)
+    defer { try? fm.removeItem(at:tmp) }
+    let log=tmp.appendingPathComponent("Logs/debug.log")
+    check("create logs",Diag.append(Data([1]),at:log))
+    try fm.removeItem(at:log.deletingLastPathComponent())
+    check("recover after cleanup",Diag.append(Data([2]),at:log) && (try? Data(contentsOf:log)) == Data([2]))
+    let current=tmp.appendingPathComponent("Current.app")
+    let next=tmp.appendingPathComponent("Candidate.app")
+    for item in [current,next] {
+        try fm.createDirectory(at:item,withIntermediateDirectories:true)
+        try Data(item.lastPathComponent.utf8).write(to:item.appendingPathComponent("info"))
+    }
+    func name(_ item:URL) -> String? { try? String(contentsOf:item.appendingPathComponent("info"),encoding:.utf8) }
+    try VerifiedUpdate.backup(current,directory:tmp.appendingPathComponent("backups"))
+    try VerifiedUpdate.backup(next,directory:tmp.appendingPathComponent("backups"))
+    check("single backup",(try? fm.contentsOfDirectory(atPath:tmp.appendingPathComponent("backups").path)) == ["Previous.zip"])
+    var preserve=false
+    do {
+        try VerifiedUpdate.swap(current,next,preserve:&preserve) {
+            check("new ready to launch",name(current) == "Candidate.app")
+            throw VerifiedUpdate.Failure.invalid
+        }
+        check("failed startup must throw",false)
+    } catch VerifiedUpdate.Failure.invalid {
+        check("failed startup restores old files",!preserve && name(current) == "Current.app")
+    }
+    try VerifiedUpdate.swap(current,next,preserve:&preserve) {}
+    check("successful startup",!preserve && name(current) == "Candidate.app")
+} catch { print(error); check("log and updater lifecycle",false) }
 
 print("== 2.0.2 regressions ==")
 for suffix in ["@", "_", "1", ".pdf", ".docx", ".jpg", ".dmg", ".ru"] {

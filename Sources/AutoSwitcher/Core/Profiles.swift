@@ -14,6 +14,12 @@ final class Profiles: ObservableObject {
     var mode: TypingMode { modes[active].flatMap(TypingMode.init(rawValue:)) ?? .current }
     private(set) var active = ""
     var browser = false
+    var editingDictionary = false {
+        didSet { if editingDictionary != oldValue { onReset?() } }
+    }
+    var ignoreDictionary: Bool {
+        editingDictionary && NSApp.isActive && NSApp.keyWindow != nil
+    }
     private var beforeAddress: KeyboardLayout?
     private var pending: DispatchWorkItem?
     private var layoutManager: LayoutManager?
@@ -30,7 +36,7 @@ final class Profiles: ObservableObject {
         let timer = Timer(timeInterval:0.35,repeats:true) { [weak self] _ in self?.checkBrowser() }
         RunLoop.main.add(timer,forMode:.common)
     }
-    private func activate() {
+    func activate() {
         pending?.cancel()
         beforeAddress = nil
         onReset?()
@@ -38,7 +44,9 @@ final class Profiles: ObservableObject {
         browser = ["com.apple.Safari","com.google.Chrome","com.microsoft.edgemac","org.mozilla.firefox","com.brave.Browser"].contains(active)
         let expected = active
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.active == expected, self.enabled, let manager=self.layoutManager else { return }
+            guard let self, self.active == expected else { return }
+            defer { self.pending = nil }
+            guard self.enabled, let manager=self.layoutManager else { return }
             let pref = self.layouts[expected] ?? ""
             let id = pref == "remember" ? self.defaults.string(forKey:"lastLayout."+expected) : pref
             if let id, let layout = KeyboardLayout(rawValue:id), manager.current() != layout {
@@ -47,7 +55,6 @@ final class Profiles: ObservableObject {
             if pref == "remember", id == nil, let layout = manager.current() {
                 self.defaults.set(layout.rawValue,forKey:"lastLayout."+expected)
             }
-            self.pending = nil
             manager.refreshKeyMapIfNeeded()
             self.checkBrowser()
         }

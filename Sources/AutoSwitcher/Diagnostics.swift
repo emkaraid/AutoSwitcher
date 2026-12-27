@@ -5,16 +5,45 @@ enum Diag {
     ///   ~/Library/Logs/AutoSwitcher/debug.log
     /// Survives reboots, is auto-recognised by Console.app, and shows up
     /// in any standard "show logs" tool. Created lazily on first write.
-    static let path: String = {
-        let dir = (NSHomeDirectory() as NSString)
-            .appendingPathComponent("Library/Logs/AutoSwitcher")
-        try? FileManager.default.createDirectory(
-            atPath: dir,
-            withIntermediateDirectories: true,
-            attributes: nil
-        )
-        return (dir as NSString).appendingPathComponent("debug.log")
-    }()
+    static let path = (NSHomeDirectory() as NSString)
+        .appendingPathComponent("Library/Logs/AutoSwitcher/debug.log")
+
+    // Runs on the serial log queue. An external cleanup can remove either
+    // the file or the entire directory between two writes.
+    static func append(_ data:Data, at url:URL) -> Bool {
+        let fm = FileManager.default
+        for attempt in 0...1 {
+            do {
+                if attempt == 1 {
+                    try fm.createDirectory(at:url.deletingLastPathComponent(),withIntermediateDirectories:true,
+                                           attributes:[.posixPermissions:0o700])
+                }
+                if !fm.fileExists(atPath:url.path) {
+                    guard fm.createFile(atPath:url.path,contents:nil,attributes:[.posixPermissions:0o600]) else { continue }
+                }
+                let handle = try FileHandle(forWritingTo:url)
+                defer { try? handle.close() }
+                try handle.seekToEnd()
+                try handle.write(contentsOf:data)
+                return true
+            } catch { continue }
+        }
+        return false
+    }
+
+    private static func write(_ data:Data) {
+        let ok = append(data,at:URL(fileURLWithPath:path))
+        DispatchQueue.main.async { EngineHealth.shared.recordLogging(ok) }
+    }
+    static func ensureLog(_ completion:@escaping (Bool)->Void) {
+        queue.async {
+            let ok = append(Data(),at:URL(fileURLWithPath:path))
+            DispatchQueue.main.async {
+                EngineHealth.shared.recordLogging(ok)
+                completion(ok)
+            }
+        }
+    }
 
     private static let isoFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -41,6 +70,7 @@ enum Diag {
     static func clear() {
         queue.async {
             for file in [path,path+".prev"] { try? FileManager.default.removeItem(atPath:file) }
+            write(Data())
         }
     }
     private static var rotated = false
@@ -58,10 +88,7 @@ enum Diag {
                 rotated = true
             }
             let data = Data((isoFormatter.string(from:date)+"  "+message+"\n").utf8)
-            if let fh = FileHandle(forWritingAtPath:path) {
-                defer { try? fh.close() }
-                do { try fh.seekToEnd(); try fh.write(contentsOf:data) } catch { return }
-            } else { fm.createFile(atPath:path,contents:data,attributes:[.posixPermissions:0o600]) }
+            write(data)
         }
     }
 }

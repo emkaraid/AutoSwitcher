@@ -17,7 +17,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/autoswitcher-e2e.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 
 BIN="${WORK}/AutoSwitcherE2E"
-swiftc -O -o "${BIN}" "${HERE}/scripts/e2e/main.swift"
+swiftc -O -o "${BIN}" "${HERE}/scripts/e2e/Keyboard.swift" "${HERE}/scripts/e2e/main.swift"
 
 if ! pgrep -x AutoSwitcher >/dev/null; then
     echo "AutoSwitcher is not running — nothing to test." >&2

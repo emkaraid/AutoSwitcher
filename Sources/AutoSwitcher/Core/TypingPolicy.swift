@@ -32,6 +32,10 @@ struct ModifierTap {
 enum TypingPolicy {
     static let technical = Set("гро грп гсн шрп пнд ндс снт фнс пдф рпг гост сп снип мпа кпа кВт рф пэ ду ту ип ооо мм км см кг руб млн шт ст ст. sql dns pdf ftp http https ssh vpn api ip url www npm html js css app txt png jpg gif doc docx xlsx dwg dxf cad rar zip mac os usb gpu cpu usd gb git src ru com org net xml json tcp udp".lowercased().split(separator:" ").map(String.init))
 
+    static let identifierSymbols = "@/_#=+~"
+    static let extensions = technical.union(
+        "csv md swift py ts heic webp jpeg mp3 mp4 mov dmg io dev ppt pptx xls xlsm 7z tar gz odt ods odg odp rtf pages key numbers yaml yml svg exe bak sql log sh jsonl".split(separator:" ").map(String.init))
+
     static func protected(_ word: String, enabled: Bool = true) -> Bool {
         guard enabled else { return false }
         let core = word.trimmingCharacters(in: .punctuationCharacters)
@@ -40,7 +44,7 @@ enum TypingPolicy {
         if !letters.isEmpty && letters.count <= 6 && letters.allSatisfy(\.isUppercase) { return true }
         if core.contains(where: \.isLowercase) && core.dropFirst().contains(where: \.isUppercase) { return true }
         if core.contains("."), let ext = core.split(separator:".").last,
-           technical.contains(ext.lowercased()) { return true }
+           extensions.contains(ext.lowercased()) { return true }
         return false
     }
 
@@ -59,24 +63,61 @@ enum TypingPolicy {
             original += key
             if c.isNumber && protectNumbers { return true }
             guard source == .english else { return false }
-            if "@_=".contains(c) { return true }
-            guard protectTechnical, let dot = original.lastIndex(of:".") else { return false }
-            let ext = original[original.index(after:dot)...].lowercased()
-            return !ext.isEmpty && (TypingPolicy.technical.contains(ext) ||
-                ["csv","md","swift","py","js","ts","heic","webp","jpeg","mp3","mp4","mov","dmg","org","io","dev"].contains(ext))
+            if TypingPolicy.identifierSymbols.contains(c) { return true }
+            return TypingPolicy.protected(original, enabled:protectTechnical)
         }
     }
 
-    // Only keep structural context until whitespace. Never persist the input.
+    // Only structural context is retained. Remember where blocking began
+    // so Backspace can undo it without storing addresses or paths.
     struct Token {
-        var blocked = false
-        var length = 0
+        private var blockedFrom: Int?
+        private(set) var length = 0
+        var blocked: Bool { blockedFrom != nil || length > 32 }
+
         mutating func feed(_ text: String) {
             for c in text {
                 if c.isWhitespace { self = Token(); continue }
                 length += 1
-                if length > 32 || "@/_#=+~".contains(c) || (c == "\\" && length == 1) { blocked = true }
+                if blockedFrom == nil, identifierSymbols.contains(c) || (c == "\\" && length == 1) {
+                    blockedFrom = length
+                }
             }
+        }
+
+        mutating func protect(through count: Int) {
+            length = max(length,count)
+            if blockedFrom == nil { blockedFrom = max(1,length) }
+        }
+
+        mutating func backspace() {
+            length = max(0,length-1)
+            if let start = blockedFrom, start > length { blockedFrom = nil }
+        }
+    }
+
+    // A standalone capital may be an initial. Wait for a following
+    // misspelling that clearly decodes as a Russian word before changing it.
+    struct Initial {
+        let key: String
+        let letter: String
+
+        init?(_ key: String) {
+            guard key.count == 1, key.first?.isUppercase == true, key != "I", key != "A" else { return nil }
+            let letter = LayoutDetector.convert(key,from:.english,to:.russian)
+            guard ["Я","В","К","С","У","О","И","А","Ж"].contains(letter) else { return nil }
+            self.key = key
+            self.letter = letter
+        }
+
+        func correction(_ next:String) -> String? {
+            guard next.count >= 3, !TypingPolicy.protected(next),
+                  next.allSatisfy({ $0.isLetter || LayoutDetector.producesRussianLetter($0) }),
+                  !WordChecker.isEnglish(next) else { return nil }
+            let decoded = LayoutDetector.convert(next,from:.english,to:.russian)
+            guard decoded.allSatisfy(\.isLetter),
+                  WordChecker.isRussian(decoded) || WordChecker.isRussian(decoded.capitalized) else { return nil }
+            return letter + " " + decoded
         }
     }
 

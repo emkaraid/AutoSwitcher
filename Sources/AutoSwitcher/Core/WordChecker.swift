@@ -18,11 +18,15 @@ import AppKit
 
 enum WordChecker {
     static private(set) var healthy = true
+    static private(set) var englishReady = false
+    static private(set) var russianReady = false
     private static let cache = NSCache<NSNumber,NSNumber>()
     static func probe() {
         cache.removeAllObjects()
         healthy = true
-        let ok = isEnglish("hello") && isRussian("привет") && !isEnglish("qzxqzxqzx") && !isRussian("щъщъщъ")
+        englishReady = isEnglish("hello") && !isEnglish("qzxqzxqzx")
+        russianReady = isRussian("привет") && !isRussian("щъщъщъ")
+        let ok = englishReady && russianReady
         healthy = ok
         Diag.log("Dictionaries ready=\(ok)")
     }

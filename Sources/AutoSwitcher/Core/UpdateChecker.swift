@@ -24,7 +24,7 @@ enum UpdateChecker {
                let tag = json["tag_name"] as? String {
                 let latest = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
                 outcome = isNewer(latest, than: currentVersion)
-                    ? .updateAvailable(latest, download: dmgURL(in: json))
+                    ? .updateAvailable(latest, download: dmgURL(in: json), notes:summary(json["body"] as? String))
                     : .upToDate
             }
             DispatchQueue.main.async { present(outcome) }
@@ -64,10 +64,19 @@ enum UpdateChecker {
         return false
     }
 
+    static func summary(_ notes:String?) -> String {
+        guard let notes else { return "" }
+        let lines = notes.components(separatedBy:.newlines)
+            .map { $0.trimmingCharacters(in:.whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") && !$0.contains("SHA-256") }
+            .prefix(6).joined(separator:"\n")
+        return String(lines.prefix(600))
+    }
+
     // MARK: - UI
 
     private enum Outcome {
-        case updateAvailable(String, download: URL?)
+        case updateAvailable(String, download: URL?, notes:String)
         case upToDate
         case error
     }
@@ -78,12 +87,15 @@ enum UpdateChecker {
         alert.alertStyle = .informational
 
         switch outcome {
-        case .updateAvailable(let version, let download):
+        case .updateAvailable(let version, let download, let notes):
             Diag.log("update check: \(version) available (current \(currentVersion))")
             alert.messageText = l10n.t("upd.available", version)
             if download != nil {
                 alert.informativeText = l10n.isRussian ? "Установлена версия \(currentVersion). После проверки подписи приложение перезапустится." : "Installed version \(currentVersion). AutoSwitcher will restart after verifying the signature."
                 alert.addButton(withTitle:l10n.isRussian ? "Установить" : "Install")
+            }
+            if !notes.isEmpty {
+                alert.informativeText += "\n\n" + (l10n.isRussian ? "Что изменилось" : "Release notes") + "\n" + notes
             }
             alert.addButton(withTitle: l10n.t("upd.download"))
             alert.addButton(withTitle: l10n.t("upd.later"))

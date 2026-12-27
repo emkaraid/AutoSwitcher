@@ -3,7 +3,7 @@
 //  AutoSwitcher
 //
 //  ⌥⇧R: convert the currently selected text to the other layout.
-//  Works through the pasteboard: synthesize ⌘C, read the selection,
+//  Read the selection through Accessibility. Where direct editing fails,
 //  convert by dominant script, paste the result with ⌘V, then restore
 //  the user's previous clipboard — every item and every type (text, rich
 //  text, images, file references), not just the plain-text flavour.
@@ -44,7 +44,7 @@ enum SelectionConverter {
     }
 
     static func convertSelection(layoutManager: LayoutManager, changeCase: Bool = false) {
-        guard !busy, let focus = Focus.capture() else { return }
+        guard !busy, let focus = Focus.capture(), focus.field != nil else { return }
         busy = true
         func convert(_ string: String) -> (String, KeyboardLayout?)? {
             if changeCase { return (changeRegister(string),nil) }
@@ -56,9 +56,10 @@ enum SelectionConverter {
         if !focus.isWebEditor, let range, let field = focus.field, let original = focus.text(range), focus.canSet(kAXSelectedTextAttribute) {
             defer { busy = false }
             guard let (replacement,target) = convert(original), focus.valid(),
-                  focus.selectedRange?.location == range.location, focus.selectedRange?.length == range.length,
+                  focus.selectedRange?.location == range.location, focus.selectedRange?.length == range.length, focus.text(range) == original,
                   AXUIElementSetAttributeValue(field,kAXSelectedTextAttribute as CFString,replacement as CFString) == .success else { return }
             if let target { layoutManager.switchTo(target) }
+            EngineHealth.shared.last = .manual
             return
         }
         // Clipboard fallback for controls without AXSelectedText. Work only on main.
@@ -71,69 +72,50 @@ enum SelectionConverter {
                 DispatchQueue.main.asyncAfter(deadline:.now()+0.02) { whenReleased(remaining-1, body) }
             }
         }
-        // Chromium may return success for an AX write without editing.
-        // Paste over the verified selection, without sending Cmd-C.
-        if let range, let original = focus.text(range) {
-            guard let (replacement,target) = convert(original) else { busy=false; return }
-            whenReleased {
-                let count = pb.changeCount
-                let saved = snapshot(pb)
-                guard pb.changeCount == count, focus.valid(),
-                      let selected = focus.selectedRange, selected.location == range.location,
-                      selected.length == range.length, focus.text(range) == original,
-                      pb.changeCount == count else { busy=false; return }
-                pb.clearContents()
-                guard pb.setString(replacement,forType:.string) else {
-                    restore(pb,saved); busy=false; return
-                }
-                let ours = pb.changeCount
-                postShortcut(virtualKey:CGKeyCode(kVK_ANSI_V))
-                DispatchQueue.main.asyncAfter(deadline:.now()+0.4) {
-                    if pb.changeCount == ours { restore(pb,saved) }
-                    defer { busy=false }
-                    let edited = CFRange(location:range.location,length:replacement.utf16.count)
-                    if let target, focus.valid(), let actual = focus.text(edited),
-                       Focus.matches(actual,replacement) {
-                        layoutManager.switchTo(target)
-                    }
-                }
-            }
-            return
-        }
+        // Never paste over a selection we cannot read back. Verify the
+        // edit independently of the slower clipboard restoration timer.
+        guard let range, let original = focus.text(range), !original.isEmpty,
+              let (replacement,target) = convert(original) else { busy=false; return }
+        let initialLayout = layoutManager.current()
+        let revision = inputRevision
         whenReleased {
+            guard layoutManager.current() == initialLayout else { busy=false; return }
             let count = pb.changeCount
             let saved = snapshot(pb)
-            guard count == pb.changeCount, focus.valid() else { busy = false; return }
-            postShortcut(virtualKey: CGKeyCode(kVK_ANSI_C))
-            func waitForCopy(_ attempts: Int) {
-                guard focus.valid() else { busy = false; return }
-                if pb.changeCount == count && attempts > 0 {
-                    DispatchQueue.main.asyncAfter(deadline:.now()+0.04) { waitForCopy(attempts-1) }
-                    return
-                }
-                let copied = pb.changeCount
-                guard copied != count, let selection=pb.string(forType:.string), !selection.isEmpty,
-                      let (out,target) = convert(selection), focus.valid(), pb.changeCount == copied else {
-                    if copied != count && pb.changeCount == copied { restore(pb,saved) }
-                    busy=false
-                    return
-                }
-                whenReleased {
-                    guard pb.changeCount == copied, focus.valid() else { busy=false; return }
-                    pb.clearContents()
-                    guard pb.setString(out,forType:.string) else { restore(pb,saved); busy=false; return }
-                    let ours = pb.changeCount
-                    postShortcut(virtualKey: CGKeyCode(kVK_ANSI_V))
-                    DispatchQueue.main.asyncAfter(deadline:.now()+0.4) {
-                        if pb.changeCount == ours { restore(pb,saved) }
-                        if let target, focus.valid() { layoutManager.switchTo(target) }
-                        busy=false
-                    }
+            guard revision == inputRevision, pb.changeCount == count, focus.valid(),
+                  let selected = focus.selectedRange, selected.location == range.location,
+                  selected.length == range.length, focus.text(range) == original,
+                  pb.changeCount == count else { busy=false; return }
+            pb.clearContents()
+            guard pb.setString(replacement,forType:.string) else {
+                restore(pb,saved); busy=false; return
+            }
+            let ours = pb.changeCount
+            postShortcut(virtualKey:CGKeyCode(kVK_ANSI_V))
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.4) {
+                if pb.changeCount == ours { restore(pb,saved) }
+                busy=false
+            }
+            guard let target else { return }
+            let edited = CFRange(location:range.location,length:replacement.utf16.count)
+            func confirm(_ attempts: Int) {
+                guard attempts > 0, revision == inputRevision, Focus.generation == focus.epoch,
+                      layoutManager.current() == initialLayout else { return }
+                if focus.valid(), let caret = focus.selectedRange, caret.length == 0,
+                   caret.location == edited.location + edited.length,
+                   let actual = focus.text(edited), Focus.matches(actual,replacement) {
+                    layoutManager.switchTo(target)
+                    EngineHealth.shared.last = .manual
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.012) { confirm(attempts-1) }
                 }
             }
-            waitForCopy(15)
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.008) { confirm(28) }
         }
     }
+
+    private static var inputRevision = 0
+    static func userTyped() { inputRevision &+= 1 }
 
     /// Deep copy of everything on the pasteboard, item by item and type by
     /// type, so it can be put back exactly as it was.

@@ -30,6 +30,9 @@ struct SettingsView: View {
     @AppStorage(AppSettings.Keys.convertSelectionEnabled) var convert=true
     @AppStorage(AppSettings.Keys.autoLearnEnabled) var learn=false
     @ObservedObject var stats=StatsStore.shared
+    @EnvironmentObject private var permissions:PermissionsManager
+    @ObservedObject private var health = EngineHealth.shared
+    @State private var heartbeat = Date()
     @State var example=""
     @State var detailed=false
     private var ru:Bool { l10n.isRussian }
@@ -132,7 +135,39 @@ struct SettingsView: View {
             }
         }
     }
+    private func status(_ title:String, _ ok:Bool) -> some View {
+        LabeledContent(title) {
+            Label(ok ? "OK" : (ru ? "Проверить" : "Check"),
+                  systemImage:ok ? "checkmark.circle.fill" : "exclamationmark.triangle")
+                .foregroundStyle(ok ? Color.green : Color.orange)
+        }
+    }
     @ViewBuilder private var diagnostics: some View {
+        let _ = heartbeat
+        Section {
+            let paused = PauseManager.shared.isPaused || !UserDefaults.standard.bool(forKey: AppSettings.Keys.engineEnabled)
+            if paused {
+                LabeledContent(ru ? "Перехват клавиатуры" : "Keyboard tap",value:ru ? "Остановлен" : "Stopped")
+            } else {
+                status(ru ? "Перехват клавиатуры" : "Keyboard tap",health.monitor?.tapReady == true)
+            }
+            status(l10n.t("perm.ax"),permissions.isAXTrusted)
+            status(l10n.t("perm.im"),permissions.isInputMonitoringOK)
+            status(ru ? "Русский словарь" : "Russian dictionary",WordChecker.russianReady)
+            status(ru ? "Английский словарь" : "English dictionary",WordChecker.englishReady)
+            status(ru ? "Обе раскладки доступны" : "Both layouts available",health.layoutsReady)
+            status(ru ? "Запись журнала" : "Log writing",health.logging && FileManager.default.fileExists(atPath:Diag.path))
+            let name = NSWorkspace.shared.frontmostApplication?.localizedName ?? "—"
+            LabeledContent(ru ? "Активное приложение" : "Active app",value:name)
+            let mode = AppIgnoreList.isFrontmostAppIgnored() ? TypingMode.disabled : Profiles.shared.mode
+            LabeledContent(ru ? "Режим" : "Mode",value:mode.label)
+            LabeledContent(ru ? "Последнее действие" : "Last action",value:health.actionLabel(ru:ru))
+            HStack {
+                Button(ru ? "Проверить работоспособность" : "Run self-test") { health.check() }
+                Spacer()
+                if let checked = health.checked { Text(checked,style:.time).foregroundStyle(.secondary) }
+            }
+        }.onAppear { health.check() }
         Section {
             TextField(ru ? "Попробуйте набрать ghbdtn и пробел" : "Try typing ghbdtn and a space",text:$example)
                 .textFieldStyle(.roundedBorder)
@@ -140,14 +175,16 @@ struct SettingsView: View {
             Button(ru ? "Очистить поле" : "Clear field") { example="" }
         }.onDisappear { example="" }
         Section {
-            LabeledContent(ru ? "Системные словари" : "System dictionaries",value:WordChecker.healthy ? "OK" : "—")
-            Button(ru ? "Проверить словари" : "Test dictionaries") { WordChecker.probe(); detailed=Diag.verboseEnabled }
             Toggle(l10n.t("prefs.verboseLog"),isOn:Binding(get:{detailed},set:{ detailed=$0; Diag.setDetailed($0) }))
                 .onAppear { detailed=Diag.verboseEnabled }
-                .onReceive(Timer.publish(every:1,on:.main,in:.common).autoconnect()) { _ in detailed=Diag.verboseEnabled }
+                .onReceive(Timer.publish(every:1,on:.main,in:.common).autoconnect()) { now in detailed=Diag.verboseEnabled; heartbeat=now }
             Text(ru ? "В журнал попадают только технические события. Подробный режим отключается через 10 минут." : "Only technical events are recorded. Detailed mode expires after 10 minutes.").foregroundStyle(.secondary)
             HStack {
-                Button(l10n.t("prefs.openLog")) { NSWorkspace.shared.open(URL(fileURLWithPath:Diag.path)) }
+                Button(l10n.t("prefs.openLog")) {
+                    Diag.ensureLog { ok in
+                        if ok { NSWorkspace.shared.open(URL(fileURLWithPath:Diag.path)) }
+                    }
+                }
                 Button(ru ? "Очистить журнал" : "Clear logs") { Diag.clear() }
             }
         }

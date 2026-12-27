@@ -11,6 +11,7 @@ import UniformTypeIdentifiers
 
 struct DictionaryView: View {
     @State private var words: [String] = []
+    @FocusState private var enteringWord: Bool
     @State private var newWord: String = ""
     @State private var selection: Set<String> = []
     @ObservedObject private var l10n = L10n.shared
@@ -26,6 +27,8 @@ struct DictionaryView: View {
             HStack {
                 TextField(l10n.t("dict.placeholder"), text: $newWord)
                     .textFieldStyle(.roundedBorder)
+                    .focused($enteringWord)
+                    .onChange(of:enteringWord) { value in Profiles.shared.editingDictionary = value }
                     .onSubmit(addWord)
                 Button(l10n.t("dict.add"), action: addWord)
                     .disabled(newWord.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -48,6 +51,7 @@ struct DictionaryView: View {
         }
         .padding(16)
         .onAppear(perform: load)
+        .onDisappear { Profiles.shared.editingDictionary = false }
         .onReceive(NotificationCenter.default.publisher(for:UserDefaults.didChangeNotification)) { _ in
             if words != Whitelist.words { load() }
         }

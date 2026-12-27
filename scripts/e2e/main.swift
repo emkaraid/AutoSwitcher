@@ -19,56 +19,12 @@
 import AppKit
 import Carbon
 
-// MARK: - Keyboard model (US/ABC keycaps)
-
-/// Physical key + Shift for every character on the ABC layout, computed
-/// from the layout itself so it matches the real keyboard.
-let keyFor: [Character: (CGKeyCode, Bool)] = {
-    var map: [Character: (CGKeyCode, Bool)] = [:]
-    let filter = [kTISPropertyInputSourceID!: "com.apple.keylayout.ABC" as CFString] as CFDictionary
-    guard let src = (TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource])?.first,
-          let raw = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) else { return map }
-    let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue()
-    let layout = UnsafeRawPointer(CFDataGetBytePtr(data)!).assumingMemoryBound(to: UCKeyboardLayout.self)
-    for code in 0..<0x33 {   // all ANSI text keys live below kVK_Delete
-        for shift in [false, true] {
-            var dead: UInt32 = 0, len = 0
-            var chars = [UniChar](repeating: 0, count: 4)
-            let mods: UInt32 = shift ? UInt32((shiftKey >> 8) & 0xFF) : 0
-            UCKeyTranslate(layout, UInt16(code), UInt16(kUCKeyActionDown), mods, UInt32(LMGetKbdType()),
-                           OptionBits(kUCKeyTranslateNoDeadKeysBit), &dead, 4, &len, &chars)
-            if len == 1, let ch = String(utf16CodeUnits: chars, count: 1).first, map[ch] == nil {
-                map[ch] = (CGKeyCode(code), shift)
-            }
-        }
-    }
-    map[" "] = (CGKeyCode(kVK_Space), false)
-    return map
-}()
-
-/// TIS is main-thread-only (macOS 27 asserts it), and the test steps run on
-/// a background thread — so hop to main for every TIS call.
-func onMain<T>(_ work: () -> T) -> T {
-    Thread.isMainThread ? work() : DispatchQueue.main.sync(execute: work)
-}
-
-func selectLayout(_ id: String) {
-    onMain {
-        let filter = [kTISPropertyInputSourceID!: id as CFString] as CFDictionary
-        if let src = (TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource])?.first {
-            TISSelectInputSource(src)
-        }
-    }
-}
-
-func currentLayoutID() -> String {
-    onMain {
-        let s = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
-        return Unmanaged<CFString>.fromOpaque(TISGetInputSourceProperty(s, kTISPropertyInputSourceID)).takeUnretainedValue() as String
-    }
-}
-
 // MARK: - Test app
+
+// Simulate editors where AX identifies the field but cannot read a range.
+final class LimitedText: NSTextView {
+    override func accessibilityString(for range: NSRange) -> String? { nil }
+}
 
 final class Harness: NSObject, NSApplicationDelegate {
     var window: NSWindow!
@@ -94,7 +50,8 @@ final class Harness: NSObject, NSApplicationDelegate {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 220),
                           styleMask: [.titled], backing: .buffered, defer: false)
         window.title = "AutoSwitcher E2E — please don't touch the keyboard"
-        textView = NSTextView(frame: window.contentView!.bounds.insetBy(dx: 12, dy: 12))
+        let area = window.contentView!.bounds.insetBy(dx:12,dy:12)
+        textView = CommandLine.arguments.contains("--limited") ? LimitedText(frame:area) : NSTextView(frame:area)
         textView.isRichText = false
         textView.font = .systemFont(ofSize: 18)
         textView.isAutomaticSpellingCorrectionEnabled = false
@@ -258,6 +215,53 @@ final class Harness: NSObject, NSApplicationDelegate {
             writeReport()
         }
 
+        if CommandLine.arguments.contains("--limited") {
+            reset(layout:en)
+            typeKeys("ltkf")
+            DispatchQueue.main.sync { textView.string="Keep TEST"; textView.setSelectedRange(NSRange(location:9,length:0)) }
+            typeKeys(" ")
+            check("never delete unseen text","Keep TEST ",settle:0.4)
+            checkLayout("no layout switch on refusal",en)
+            reset(layout:en)
+            typeKeys("rfr ")
+            check("unreadable range preserves input","rfr ",settle:0.4)
+            DispatchQueue.main.sync { textView.string="Keep TEST"; textView.setSelectedRange(NSRange(location:9,length:0)) }
+            optionTap()
+            check("no blind Option","Keep TEST",settle:0.4)
+            return
+        }
+        if CommandLine.arguments.contains("--audit") {
+            for keys in ["ghbdtn+work@example.org ","ghbdtn/test.txt ","ghbdtn.pptx ","ghbdtnReport ","ghbdtn.7z "] {
+                for pace in [0.09,0.008] {
+                    reset(layout:en)
+                    typeKeys(keys,interval:pace)
+                    check("keep \(keys) at \(pace)",keys,settle:0.38)
+                    checkLayout("stay ABC",en)
+                }
+            }
+            reset(layout:en)
+            typeKeys("a@")
+            post(CGKeyCode(kVK_Delete))
+            post(CGKeyCode(kVK_Delete))
+            typeKeys("ghbdtn ")
+            check("cleared address","привет ",settle:0.4)
+            for (keys,expected) in [("Z [jxe ","Я хочу "),("D vjcrdt ","В москве "),("C DNS ","C DNS "),("Z drive ","Z drive ")] {
+                reset(layout:en)
+                typeKeys(keys,interval:0.065)
+                check("initial \(keys)",expected,settle:0.4)
+            }
+            reset(layout:en)
+            typeKeys("ghjdthrf ",interval:0.09)
+            check("early prefix","проверка ",settle:0.4)
+            optionTap()
+            check("whole word undo","ghjdthrf ",settle:0.4)
+            typeKeys("ghjdthrf ",interval:0.09)
+            check("full undo memory","ghjdthrf ghjdthrf ",settle:0.4)
+            reset(layout:en)
+            typeKeys("ghjdthrf ",interval:0.009)
+            check("undo after cursor move","ghjdthrf ",settle:0.4)
+            return
+        }
         if CommandLine.arguments.contains("--regression") {
             let wait:TimeInterval=0.36
             func verify(_ name:String,_ expected:String) {check(name,expected,settle:wait)}
@@ -330,12 +334,12 @@ final class Harness: NSObject, NSApplicationDelegate {
             typeKeys("ghbdtn.pdf ",interval:0.095)
             verify("filename starts like word","ghbdtn.pdf ")
             reset(layout:en)
-            typeKeys("ghbdtn ",interval:0.08)
-            verify("word after smart prefix","привет ")
+            typeKeys("ghjdthrf ",interval:0.08)
+            verify("word after smart prefix","проверка ")
             optionTap()
-            verify("undo whole word","ghbdtn ")
-            typeKeys("ghbdtn ",interval:0.09)
-            verify("same immediately after undo","ghbdtn ghbdtn ")
+            verify("undo whole word","ghjdthrf ")
+            typeKeys("ghjdthrf ",interval:0.09)
+            verify("same immediately after undo","ghjdthrf ghjdthrf ")
             reset(layout:ru)
             typeKeys("hello ",interval:0.09)
             verify("reverse","hello ")
@@ -375,10 +379,13 @@ final class Harness: NSObject, NSApplicationDelegate {
             reset(layout:en); typeKeys("ghbctn ")
             optionTap()
             check("manual last","присет ")
+            // The previous undo protects the start of ghbdtn for 30 s.
             reset(layout:en); typeKeys("ghbd")
-            check("early","прив")
+            check("keep prefix of cancelled question","ghbd")
+            reset(layout:en); typeKeys("ghjd")
+            check("early","пров")
             optionTap()
-            check("undo early","ghbd")
+            check("undo early","ghjd")
             return
         }
         if CommandLine.arguments.contains("--extra") {
@@ -397,6 +404,13 @@ final class Harness: NSObject, NSApplicationDelegate {
             check("optional correction on Enter","привет\n")
             optionTap()
             check("Option after correction on Enter","привет\n")
+            for flags:CGEventFlags in [[],.maskShift] {
+                reset(layout:en)
+                typeKeys("ltkf")
+                DispatchQueue.main.sync { textView.string="Keep TEST"; textView.setSelectedRange(NSRange(location:9,length:0)) }
+                post(CGKeyCode(kVK_Return),flags:flags)
+                check("return preserved after refusal \(flags.rawValue)","Keep TEST\n",settle:0.45)
+            }
             reset(layout:en)
             DispatchQueue.main.sync { textView.string="Hello"; textView.selectAll(nil) }
             post(CGKeyCode(kVK_ANSI_U),flags:[.maskAlternate,.maskShift])

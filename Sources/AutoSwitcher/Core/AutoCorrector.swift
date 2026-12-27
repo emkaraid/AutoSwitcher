@@ -110,7 +110,7 @@ final class AutoCorrector {
 
     /// Records the last correction so SmartUndoManager can revert it.
     struct LastCorrection {
-        let originalWrongText: String   // the word the user actually typed
+        var originalWrongText: String   // the word the user actually typed
         var originalTrailing: String    // the boundary they typed after it, as typed
         var correctedText: String       // what we typed instead (word + converted boundary)
         let fromLayout: KeyboardLayout  // layout active when user was typing
@@ -155,6 +155,27 @@ final class AutoCorrector {
         return true
     }
 
+    // Keep an early correction tied to the entire word up to its boundary.
+    func continueUndo(original: String, displayed: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard var record = _lastCorrection, !record.isManual, record.originalTrailing.isEmpty,
+              !displayed.isEmpty, original.count == displayed.count else { return false }
+        record.originalWrongText = original
+        record.correctedText = displayed
+        _lastCorrection = record
+        return true
+    }
+
+    func removeUndoBoundary() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard var record = _lastCorrection, !record.originalTrailing.isEmpty,
+              !record.correctedText.isEmpty else { return false }
+        record.originalTrailing.removeLast()
+        record.correctedText.removeLast()
+        _lastCorrection = record
+        return true
+    }
+
     var onAbort: (() -> Void)?
     var onRevert: ((String) -> Void)?
     @discardableResult
@@ -173,17 +194,17 @@ final class AutoCorrector {
     }
 
     @discardableResult
-    func revertLastCorrection() -> Bool {
+    func revertLastCorrection(explicit:Bool = false) -> Bool {
         guard !isCorrecting, let last = lastCorrection, !last.isManual,
               let focus = lastFocus, focus.valid(), layoutManager.available(last.fromLayout) else { return false }
-        start(focus:focus, record:last, undo:true, playSound:false, trailingKey:nil)
+        start(focus:focus, record:last, undo:true, playSound:false, trailingKey:nil, explicitUndo:explicit)
         return true
     }
 
     // One main-runloop transaction. Only the fallback uses synthesized delete
     // events. Never repeat an AX write whose result is uncertain.
     private func start(focus: Focus, record: LastCorrection, undo: Bool, playSound: Bool,
-                       trailingKey: (code: CGKeyCode, flags: CGEventFlags)?) {
+                       trailingKey: (code: CGKeyCode, flags: CGEventFlags)?, explicitUndo:Bool = false) {
         invalidateUndo()
         lock.lock()
         _isCorrecting = true
@@ -196,36 +217,57 @@ final class AutoCorrector {
             var success = false
             var method = "cancel"
             let initial = self.deliveryID
+            let clock = { Int((ProcessInfo.processInfo.systemUptime-start)*1000) }
+            var switched = 0, edited = 0
             defer {
                 let layout = success ? target : (self.layoutManager.current() ?? record.fromLayout)
                 if !success { self.onAbort?() }
+                EngineHealth.shared.last = !success ? .skipped : undo ? .reverted :
+                    record.restoresIdentifier ? .kept : record.isManual ? .manual : .corrected
                 if initial == self.deliveryID {
-                    self.finishDelivery(focus, layout:layout)
+                    // AX and TIS can stall the tap on a cold launch. Let it
+                    // drain pending physical keys before accepting live input
+                    // in the new layout, just as we do for synthetic key-ups.
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.012) {
+                        self.finishDelivery(focus, layout:layout)
+                    }
                 } else {
                     self.waitForDelivery(since:initial, focus:focus, layout:layout)
                 }
                 let ms = Int((ProcessInfo.processInfo.systemUptime-start)*1000)
-                Diag.log("correction \(method) complete=\(success) ms=\(ms)")
+                Diag.log("correction \(method) complete=\(success) ms=\(ms) switched=\(switched) edited=\(edited)")
             }
             guard focus.valid() else { return }
+            // The boundary was swallowed by the tap. On a safe refusal it
+            // still belongs in the original field, with its original flags.
+            func returnBoundary() {
+                guard !undo, focus.valid() else { return }
+                if let key = trailingKey {
+                    self.postKey(virtualKey:key.code,modifiers:key.flags)
+                } else if !record.originalTrailing.isEmpty {
+                    self.postUnicode(record.originalTrailing)
+                }
+            }
             let previous = self.layoutManager.current()
             guard previous == target || self.layoutManager.switchTo(target) else {
-                if focus.valid(), !undo { self.postUnicode(record.originalTrailing) }
+                returnBoundary()
                 return
             }
             guard focus.valid() else { return }
-            let replacement = focus.replaceSuffix(old,with:result)
+            switched = clock()
+            let replacement = focus.replaceSuffix(old,with:result,explicitUndo:explicitUndo)
+            edited = clock()
             switch replacement {
             case .done: method="accessibility"
             case .abort:
                 if focus.valid() {
                     if let previous, previous != target { self.layoutManager.switchTo(previous) }
-                    if !undo && !record.originalTrailing.isEmpty { self.postUnicode(record.originalTrailing) }
+                    returnBoundary()
                 }
                 return
-            case .fallback, .webKeys:
+            case .verifiedKeys:
                 guard focus.valid() else { return }
-                method = replacement == .webKeys ? "web-keys" : "keys"
+                method = "verified-keys"
                 for _ in old {
                     guard focus.valid(checkField:false) else { return }
                     self.postKey(virtualKey:CGKeyCode(kVK_Delete),modifiers:[])
@@ -250,10 +292,9 @@ final class AutoCorrector {
             success = true
             if undo {
                 self.onRevert?(record.originalWrongText)
-                StatsStore.shared.recordRevert()
             }
-            else {
-                if record.restoresIdentifier { StatsStore.shared.recordRevert(); return }
+            DispatchQueue.main.async {
+                if undo || record.restoresIdentifier { StatsStore.shared.recordRevert(); return }
                 if !record.isManual { StatsStore.shared.recordCorrection() }
                 NotificationCenter.default.post(name:.autoSwitcherDidCorrect,object:nil)
                 if playSound { NSSound(named:NSSound.Name("Tink"))?.play() }

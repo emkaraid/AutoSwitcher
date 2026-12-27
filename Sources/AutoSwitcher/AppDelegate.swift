@@ -52,7 +52,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         AppIgnoreList.startObserving()
         Profiles.shared.onReset = { [weak self] in self?.keyboardMonitor.resetContext() }
         Profiles.shared.start(layoutManager)
+        EngineHealth.shared.monitor = keyboardMonitor
+        EngineHealth.shared.manager = layoutManager
         WordChecker.probe()
+        // The first DateFormatter and status icon can be expensive on a
+        // cold launch. Prepare them outside the keyboard event callback.
+        _ = StatsStore.shared
+        _ = layoutState
+        _ = FlagIcon.image(for:.english)
+        _ = FlagIcon.image(for:.russian)
 
         // Build the EN↔RU character table from the user's real layouts
         // before the first keystroke is analysed. (`current()` first, so the
@@ -65,7 +73,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         // subsequent launches we just read the cached TCC decisions.
         permissionsManager.requestPermissionsIfNeeded()
         observeSettingsAndPermissions()
+        VerifiedUpdate.engineChanged = { [weak self] in self?.startEngineIfReady() }
         startEngineIfReady()
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.75) { [weak self] in
+            guard let self else { return }
+            let enabled = UserDefaults.standard.bool(forKey:AppSettings.Keys.engineEnabled)
+            VerifiedUpdate.confirmStartup(ready:WordChecker.healthy &&
+                (!enabled || (self.permissionsManager.isTrusted && self.keyboardMonitor.tapReady)))
+        }
 
         // If permissions are still missing, walk the user through them with
         // a proper onboarding window (deep links into System Settings)
@@ -151,7 +166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     private func startEngineIfReady() {
         let enabled = UserDefaults.standard.object(forKey: AppSettings.Keys.engineEnabled) as? Bool ?? true
         let paused = PauseManager.shared.isPaused
-        let shouldRun = enabled && !paused && permissionsManager.isTrusted
+        let shouldRun = enabled && !paused && permissionsManager.isTrusted && !VerifiedUpdate.handoff
         // This fires on EVERY UserDefaults change (including the stats
         // counters after each correction) — log only actual transitions to
         // keep the diagnostics file readable.
@@ -161,6 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             Diag.log("startEngineIfReady — enabled=\(enabled) paused=\(paused) AX=\(ax) IM=\(imOK)")
         }
         if shouldRun {
+            if !keyboardMonitor.isRunning { Profiles.shared.activate() }
             keyboardMonitor.start()
         } else {
             keyboardMonitor.stop()
